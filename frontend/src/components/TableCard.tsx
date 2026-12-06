@@ -35,8 +35,11 @@ import {
     Send,
     Megaphone,
     Plus,
-    Edit2
+    Edit2,
+    QrCode,
+    Store
 } from 'lucide-react';
+import TableQrModal from './TableQrModal';
 
 const PS_MESSAGE_PRESETS = [
     { label: '⏱️ Sisa 10 menit', value: 'Waktu bermain Anda tersisa 10 menit lagi!' },
@@ -337,13 +340,13 @@ const stateThemes = {
         labelStyle: 'bg-sky-500/15 text-sky-300 border-sky-500/20',
     },
     [TableStatus.WARNING]: {
-        card: 'bg-amber-950 border-amber-700/40',
+        card: 'bg-amber-950/90 border-amber-500/40 shadow-lg shadow-amber-950/40',
         headerBg: '',
         accent: 'text-amber-400',
         accentBg: 'bg-amber-500/10',
         dot: 'bg-amber-400',
         label: 'ENDING',
-        labelStyle: 'bg-amber-500/15 text-amber-300 border-amber-500/20',
+        labelStyle: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
     },
     [TableStatus.WAITING_PAYMENT]: {
         card: 'bg-violet-950 border-violet-700/40',
@@ -377,6 +380,7 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
     const [isPreviewOpen, setIsPreviewOpen] = useState(false);
     const [selectedItemIds, setSelectedItemIds] = useState<number[]>([]);
     const [isMsgModalOpen, setIsMsgModalOpen] = useState(false);
+    const [showQrModal, setShowQrModal] = useState(false);
     const [tvLocked, setTvLocked] = useState(false);
     const [tvToggling, setTvToggling] = useState(false);
 
@@ -544,10 +548,34 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
     }, [table.status, table.endTime, table.startTime, table.sessionType, table.activeTransaction, table.grandTotal]);
 
 
+    const isCustomerAtCashier = Boolean(
+        table.status !== TableStatus.AVAILABLE &&
+        table.activeTransaction &&
+        Boolean((table as any).customerAtCashier) &&
+        (
+            !(table as any).customerAtCashierTxId ||
+            (table as any).customerAtCashierTxId === table.activeTransaction?.id
+        )
+    );
+
+    // Cek apakah kedatangan customer di kasir adalah untuk EXTEND / Tambah Waktu
+    // Yaitu jika meja masih aktif bermain (IN_USE / WARNING) dan bukan antrean pelunasan sesi (WAITING_PAYMENT)
+    const isExtendCashierRequest = Boolean(
+        isCustomerAtCashier &&
+        (
+            table.status === TableStatus.IN_USE ||
+            table.status === TableStatus.WARNING ||
+            Boolean((table as any).customerAtCashierIsExtend)
+        )
+    );
+
     // Frontend Guard: Jika status meja masih aktif tapi transaksi sudah hilang (sudah dibayar/checkout),
     // paksa status menjadi AVAILABLE untuk menghindari delay/kartu nyangkut.
+    // TAPI jangan pernah paksa AVAILABLE jika status adalah WAITING_PAYMENT atau pelanggan sedang di kasir!
     const effectiveStatus = (
-        (table.status === TableStatus.IN_USE || table.status === TableStatus.WARNING || table.status === TableStatus.WAITING_PAYMENT) && !table.activeTransaction
+        (table.status === TableStatus.IN_USE || table.status === TableStatus.WARNING)
+        && !table.activeTransaction
+        && !isCustomerAtCashier
     ) ? TableStatus.AVAILABLE : table.status;
 
     const theme = stateThemes[effectiveStatus] || stateThemes[TableStatus.MAINTENANCE];
@@ -564,6 +592,11 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
     }
     const isMember = !!member;
     const tierName = member?.tier?.name?.toUpperCase() || 'MEMBER';
+    const isSelfServiceTable = Boolean(
+        (table as any).lastSessionData?.isSelfService ||
+        (table.activeTransaction as any)?.remarks?.includes('[SELF-SERVICE QRIS]') ||
+        (table.activeTransaction as any)?.billingDetails?.selfService
+    );
 
     // Balance Guard Logic
     const [balanceState, setBalanceState] = useState<'NORMAL' | 'LOW' | 'URGENT'>('NORMAL');
@@ -639,6 +672,7 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
             ${theme.card}
             ${isOffline ? 'opacity-70' : ''} 
             flex flex-col h-full
+            ${isCustomerAtCashier ? 'border-2 border-emerald-400/90 ring-4 ring-emerald-500/25 shadow-[0_0_35px_rgba(16,185,129,0.35)]' : ''}
             ${effectiveStatus === TableStatus.AVAILABLE ? 'hover:shadow-lg hover:shadow-slate-200/50 hover:-translate-y-0.5' : ''}
             ${effectiveStatus === TableStatus.IN_USE ? 'shadow-lg shadow-slate-900/20' : ''}
             ${effectiveStatus === TableStatus.WARNING ? 'shadow-lg shadow-amber-900/20' : ''}
@@ -660,37 +694,101 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
                             {table.categoryRelation?.name || table.category || 'REGULAR'}
                         </span>
                     </div>
-                    {isMember && isDark && (
-                        <div className="flex items-center gap-1 bg-white/10 text-white/80 px-2 py-0.5 rounded-full text-[8px] sm:text-[10px] font-bold border border-white/10 shrink-0 tracking-wider">
-                            <CreditCard className="w-2.5 h-2.5" />
-                            {tierName}
-                        </div>
-                    )}
-                    {/* Active Voucher Badge */}
-                    {isDark && (table as any).lastSessionData?.activeVoucher && (
-                        <div className="flex items-center gap-1 bg-violet-500/20 text-violet-300 px-2 py-0.5 rounded-full text-[8px] sm:text-[10px] font-bold border border-violet-500/20 shrink-0 tracking-wider animate-pulse">
-                            🏷️ VOUCHER
-                        </div>
-                    )}
-                    {table.isBooked && (
-                        <div className="flex items-center gap-1 bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full text-[8px] sm:text-[10px] font-bold border border-amber-200 animate-pulse shrink-0">
-                            <AlertTriangle className="w-2.5 h-2.5" />
-                            {table.bookedByName}
-                        </div>
-                    )}
                 </div>
-                <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[9px] sm:text-[11px] font-bold uppercase tracking-wider shrink-0 border ${isOffline ? 'bg-slate-200 text-slate-500 border-slate-300' : theme.labelStyle}`}>
-                    {isOffline ? <WifiOff className="w-3 h-3" /> : <Circle className="w-1.5 h-1.5 fill-current" />}
-                    {isOffline ? 'OFFLINE' : (table.status === TableStatus.WARNING
-                        ? (parseInt(timeLeft.split(':')[0] || '0') === 0 && parseInt(timeLeft.split(':')[1] || '0') < 5 ? 'URGENT' : 'ENDING')
-                        : table.status === TableStatus.WAITING_PAYMENT ? 'BILLING'
-                            : theme.label)}
+                <div className="flex items-center gap-1.5 shrink-0">
+                    {effectiveStatus !== TableStatus.AVAILABLE && (
+                        <button
+                            type="button"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                setShowQrModal(true);
+                            }}
+                            className={`p-1.5 rounded-lg border transition-all ${
+                                isDark
+                                    ? 'bg-white/5 border-white/10 hover:bg-white/15 text-slate-400 hover:text-emerald-400'
+                                    : 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-500 hover:text-emerald-600'
+                            }`}
+                            title={`Tampilkan / Cetak QR Meja ${table.tableName}`}
+                        >
+                            <QrCode className="w-3.5 h-3.5" />
+                        </button>
+                    )}
+                    {isCustomerAtCashier && (
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full ${
+                            isExtendCashierRequest
+                                ? 'bg-gradient-to-r from-amber-400 to-amber-500 text-slate-950 shadow-md shadow-amber-500/40'
+                                : 'bg-emerald-500 text-slate-950 shadow-md shadow-emerald-500/40'
+                        } text-[9px] font-black uppercase tracking-wider animate-bounce`}>
+                            {isExtendCashierRequest ? <Clock className="w-3 h-3" /> : <Store className="w-3 h-3" />}
+                            {isExtendCashierRequest ? 'EXTEND DI KASIR' : 'DI KASIR'}
+                        </span>
+                    )}
+                    <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[9px] sm:text-[11px] font-bold uppercase tracking-wider shrink-0 border ${isOffline ? 'bg-slate-200 text-slate-500 border-slate-300' : theme.labelStyle}`}>
+                        {isOffline ? <WifiOff className="w-3 h-3" /> : <Circle className="w-1.5 h-1.5 fill-current" />}
+                        {isOffline ? 'OFFLINE' : (table.status === TableStatus.WARNING
+                            ? (parseInt(timeLeft.split(':')[0] || '0') === 0 && parseInt(timeLeft.split(':')[1] || '0') < 5 ? 'URGENT' : 'ENDING')
+                            : table.status === TableStatus.WAITING_PAYMENT ? 'BILLING'
+                                : theme.label)}
+                    </div>
                 </div>
             </div>
 
-            {/* ─── Balance Alerts ─── */}
-            {(balanceState !== 'NORMAL' || (effectiveStatus === TableStatus.WAITING_PAYMENT && isMember && effectiveBalance <= 5000)) && (
+            {/* ─── Informative Alert: Pelanggan Sudah di Depan Kasir ─── */}
+            {isCustomerAtCashier && (
+                <div className={`mx-3 mt-2 px-3 py-2 rounded-xl ${
+                    isExtendCashierRequest
+                        ? 'bg-gradient-to-r from-amber-500/25 via-emerald-500/20 to-amber-500/25 border-amber-500/40 shadow-amber-500/10'
+                        : 'bg-gradient-to-r from-emerald-500/25 via-teal-500/20 to-emerald-500/25 border-emerald-500/40 shadow-emerald-500/10'
+                } border flex items-center justify-between shadow-md animate-in fade-in zoom-in-95 duration-300`}>
+                    <div className="flex items-center gap-2">
+                        <span className="relative flex h-2 w-2 shrink-0">
+                            <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${
+                                isExtendCashierRequest ? 'bg-amber-400' : 'bg-emerald-400'
+                            } opacity-75`}></span>
+                            <span className={`relative inline-flex rounded-full h-2 w-2 ${
+                                isExtendCashierRequest ? 'bg-amber-500' : 'bg-emerald-500'
+                            }`}></span>
+                        </span>
+                        <div className="leading-tight text-left">
+                            <p className={`text-[10px] font-black uppercase tracking-wider ${
+                                isExtendCashierRequest ? 'text-amber-300' : 'text-emerald-300'
+                            } flex items-center gap-1`}>
+                                {isExtendCashierRequest ? (
+                                    <Clock className="w-3 h-3 text-amber-400" />
+                                ) : (
+                                    <Store className="w-3 h-3 text-emerald-400" />
+                                )}
+                                <span>Pelanggan di Kasir</span>
+                            </p>
+                            <p className="text-[11px] font-bold text-white">
+                                {isExtendCashierRequest ? 'Ingin Tambah Waktu (Extend)' : 'Siap Melunasi Tagihan'}
+                            </p>
+                        </div>
+                    </div>
+                    <span className={`px-2 py-0.5 rounded-lg ${
+                        isExtendCashierRequest
+                            ? 'bg-gradient-to-r from-amber-400 to-amber-500 text-slate-950 shadow-amber-500/30'
+                            : 'bg-emerald-500 text-slate-950 shadow-emerald-500/30'
+                    } font-black text-[9px] uppercase tracking-wider shrink-0 shadow-sm animate-pulse`}>
+                        {isExtendCashierRequest ? 'EXTEND' : 'ANTRE'}
+                    </span>
+                </div>
+            )}
+
+            {/* ─── Balance Alerts & Session Badges ─── */}
+            {(balanceState !== 'NORMAL' || (effectiveStatus === TableStatus.WAITING_PAYMENT && isMember && effectiveBalance <= 5000) || table.isBooked || (isDark && (table as any).lastSessionData?.activeVoucher)) && (
                 <div className={`px-4 py-1.5 flex flex-wrap gap-1.5 ${isDark ? 'border-b border-white/[0.06]' : 'border-b border-slate-100'}`}>
+                    {table.isBooked && (
+                        <div className="bg-amber-500/20 text-amber-300 px-2.5 py-0.5 rounded-full flex items-center gap-1 text-[8px] sm:text-[10px] font-bold border border-amber-500/20 animate-pulse shrink-0">
+                            <AlertTriangle className="w-2.5 h-2.5" />
+                            BOOKED: {table.bookedByName}
+                        </div>
+                    )}
+                    {isDark && (table as any).lastSessionData?.activeVoucher && (
+                        <div className="flex items-center gap-1 bg-violet-500/20 text-violet-300 px-2.5 py-0.5 rounded-full text-[8px] sm:text-[10px] font-bold border border-violet-500/20 shrink-0 tracking-wider animate-pulse">
+                            🏷️ VOUCHER
+                        </div>
+                    )}
                     {balanceState === 'URGENT' && (
                         <div className="bg-rose-500/20 text-rose-300 px-2.5 py-0.5 rounded-full flex items-center gap-1 text-[8px] sm:text-[10px] font-bold border border-rose-500/20 animate-pulse">
                             <AlertCircle className="w-2.5 h-2.5" />
@@ -733,6 +831,12 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
                         <span className="text-[10px] sm:text-[12px] font-bold uppercase tracking-[0.2em] text-slate-300">
                             Ready
                         </span>
+                        {(table as any).activationPin && (
+                            <div className="mt-2.5 flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400">
+                                <span className="text-[9px] font-black uppercase tracking-wider text-emerald-400/70">PIN:</span>
+                                <span className="font-mono font-black text-xs tracking-widest text-emerald-300">{(table as any).activationPin}</span>
+                            </div>
+                        )}
                     </div>
                 ) : (
                     <>
@@ -744,9 +848,23 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
                                 {(table.activeTransaction?.customerName || 'T').charAt(0)}
                             </div>
                             <div className="min-w-0 flex-1 leading-tight">
-                                <p className={`text-sm font-bold truncate ${isDark ? 'text-white' : 'text-slate-800'}`}>
-                                    {table.activeTransaction?.customerName || 'Tamu'}
-                                </p>
+                                <div className="flex items-center justify-between gap-1.5">
+                                    <p className={`text-sm font-bold truncate ${isDark ? 'text-white' : 'text-slate-800'}`}>
+                                        {table.activeTransaction?.customerName || 'Tamu'}
+                                    </p>
+                                    {isSelfServiceTable && (
+                                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[8px] sm:text-[9px] font-black tracking-wider uppercase shrink-0 shadow-sm border ${
+                                            effectiveStatus === TableStatus.WARNING
+                                                ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                                                : isDark
+                                                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                                                    : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                        }`} title="Sesi QR Mandiri (Pelanggan bayar langsung via QRIS)">
+                                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                                            QR MANDIRI
+                                        </span>
+                                    )}
+                                </div>
                                 {isMember && <p className="text-[8px] sm:text-[10px] font-bold text-sky-400/70 uppercase tracking-[0.15em] leading-none mt-0.5">{tierName}</p>}
                                 <div className={`text-[9px] sm:text-[11px] line-clamp-1 leading-tight mt-0.5 ${isDark ? 'text-white/40' : 'text-slate-400'}`}>
                                     {table.activeTransaction?.billingDetails && table.activeTransaction.billingDetails.length > 0 ? (
@@ -789,13 +907,20 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
 
                         {/* ──── Stats: Duration & Bill ──── */}
                         <div className="grid grid-cols-2 gap-2">
-                            <div className={`px-3 py-2.5 rounded-xl ${isDark ? 'bg-white/[0.06] border border-white/[0.06]' : 'bg-slate-50 border border-slate-100'
+                            <div className={`px-3 py-2.5 rounded-xl transition-all ${
+                                effectiveStatus === TableStatus.WARNING
+                                    ? 'bg-amber-500/15 border border-amber-500/30'
+                                    : isDark ? 'bg-white/[0.06] border border-white/[0.06]' : 'bg-slate-50 border border-slate-100'
                                 }`}>
-                                <p className={`text-[9px] sm:text-[11px] font-semibold uppercase mb-1 flex items-center gap-1 ${isDark ? 'text-white/40' : 'text-slate-400'
+                                <p className={`text-[9px] sm:text-[11px] font-semibold uppercase mb-1 flex items-center gap-1 ${
+                                    effectiveStatus === TableStatus.WARNING
+                                        ? 'text-amber-300 font-bold'
+                                        : isDark ? 'text-white/40' : 'text-slate-400'
                                     }`}>
-                                    <Timer className="w-3 h-3" /> Durasi
+                                    <Timer className="w-3 h-3" /> {effectiveStatus === TableStatus.WARNING ? 'Sisa Waktu' : 'Durasi'}
                                 </p>
-                                <p className={`text-lg font-extrabold tabular-nums tracking-tight leading-none ${effectiveStatus === TableStatus.WARNING ? 'text-amber-400' :
+                                <p className={`text-lg font-extrabold tabular-nums tracking-tight leading-none ${
+                                    effectiveStatus === TableStatus.WARNING ? 'text-amber-400 animate-pulse' :
                                     isDark ? 'text-white' : 'text-slate-800'
                                     }`}>
                                     {timeLeft}
@@ -876,25 +1001,42 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
             ═══════════════════════════════════════════════════════ */}
             <div className={`p-3 pt-0 mt-auto ${isDark ? '' : ''}`}>
                 {effectiveStatus === TableStatus.AVAILABLE ? (
-                    /* ── Available: Single full-width start button ── */
+                    /* ── Available: Start button + Self-service QR button ── */
                     hasPermission('BILLIARD_START') && (
-                        <button
-                            onClick={async () => {
-                                if (table.isOffline) {
-                                    const proceed = await showConfirm(
-                                        "Meja Sedang Offline",
-                                        "Alat meja ini sedang tidak terhubung. Apakah Anda yakin ingin memaksakan MULAI sesi di sistem?",
-                                        { confirmLabel: 'YA, LANJUTKAN', cancelLabel: 'BATAL' }
-                                    );
-                                    if (!proceed) return;
-                                }
-                                onStartSession(table.id);
-                            }}
-                            className={`w-full ${table.isOffline ? 'bg-slate-600 hover:bg-slate-700' : 'bg-emerald-600 hover:bg-emerald-700'} text-white py-2.5 rounded-xl font-bold text-xs sm:text-sm shadow-sm active:scale-[0.98] transition-all flex items-center justify-center gap-2`}
-                        >
-                            <Play className="w-3.5 h-3.5 fill-current" />
-                            MULAI
-                        </button>
+                        <div className="flex items-center gap-2">
+                            <button
+                                onClick={async () => {
+                                    if (table.isOffline) {
+                                        const proceed = await showConfirm(
+                                            "Meja Sedang Offline",
+                                            "Alat meja ini sedang tidak terhubung. Apakah Anda yakin ingin memaksakan MULAI sesi di sistem?",
+                                            { confirmLabel: 'YA, LANJUTKAN', cancelLabel: 'BATAL' }
+                                        );
+                                        if (!proceed) return;
+                                    }
+                                    onStartSession(table.id);
+                                }}
+                                className={`flex-1 ${table.isOffline ? 'bg-slate-600 hover:bg-slate-700' : 'bg-emerald-600 hover:bg-emerald-700'} text-white py-2.5 rounded-xl font-bold text-xs sm:text-sm shadow-sm active:scale-[0.98] transition-all flex items-center justify-center gap-2`}
+                            >
+                                <Play className="w-3.5 h-3.5 fill-current" />
+                                MULAI
+                            </button>
+                            <button
+                                type="button"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    setShowQrModal(true);
+                                }}
+                                className={`p-2.5 rounded-xl border transition-all ${
+                                    isDark
+                                        ? 'bg-white/5 border-white/10 hover:bg-white/15 text-emerald-400 hover:text-emerald-300'
+                                        : 'bg-emerald-50 border-emerald-200 hover:bg-emerald-100 text-emerald-700'
+                                }`}
+                                title="Lihat/Cetak QR Meja untuk Customer Self-Service"
+                            >
+                                <QrCode className="w-4 h-4" />
+                            </button>
+                        </div>
                     )
                 ) : effectiveStatus === TableStatus.WAITING_PAYMENT ? (
                     /* ── Billing: Payment actions ── */
@@ -932,10 +1074,14 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
                                             return (
                                                 <button
                                                     onClick={() => onBilling(table.id, table.activeTransaction?.id)}
-                                                    className="col-span-2 bg-violet-600 hover:bg-violet-700 text-white py-2.5 rounded-xl font-bold text-[10px] sm:text-[12px] active:scale-[0.97] transition-all flex items-center justify-center gap-1.5"
+                                                    className={`col-span-2 ${
+                                                        isCustomerAtCashier
+                                                            ? 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-lg shadow-emerald-500/30 animate-pulse'
+                                                            : 'bg-violet-600 hover:bg-violet-700 text-white'
+                                                    } py-2.5 rounded-xl font-bold text-[10px] sm:text-[12px] active:scale-[0.97] transition-all flex items-center justify-center gap-1.5`}
                                                 >
                                                     <CreditCard className="w-3.5 h-3.5" />
-                                                    BAYAR
+                                                    {isCustomerAtCashier ? 'BAYAR (DI KASIR)' : 'BAYAR'}
                                                 </button>
                                             );
                                         })()
@@ -977,15 +1123,18 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
                         ) : (
                             <button
                                 onClick={() => onExtend(table.id)}
-                                className={`w-full py-2.5 rounded-xl font-bold text-xs sm:text-sm active:scale-[0.98] transition-all flex items-center justify-center gap-2 ${effectiveStatus === TableStatus.WARNING
-                                    ? 'bg-amber-500 hover:bg-amber-600 text-white animate-pulse'
-                                    : isDark
-                                        ? 'bg-white/[0.08] hover:bg-white/[0.12] text-white/80 border border-white/[0.08]'
-                                        : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border border-slate-200'
+                                className={`w-full py-2.5 rounded-xl font-bold text-xs sm:text-sm active:scale-[0.98] transition-all flex items-center justify-center gap-2 ${
+                                    isExtendCashierRequest
+                                        ? 'bg-gradient-to-r from-amber-400 via-amber-300 to-emerald-400 hover:from-amber-300 hover:to-emerald-300 text-slate-950 font-black shadow-lg shadow-amber-500/30 animate-pulse'
+                                        : effectiveStatus === TableStatus.WARNING
+                                            ? 'bg-amber-500 hover:bg-amber-600 text-slate-950 font-black shadow-md shadow-amber-500/25 animate-pulse'
+                                            : isDark
+                                                ? 'bg-white/[0.08] hover:bg-white/[0.12] text-white/80 border border-white/[0.08]'
+                                                : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border border-slate-200'
                                     }`}
                             >
                                 <Clock className="w-3.5 h-3.5" />
-                                TAMBAH WAKTU
+                                {isExtendCashierRequest ? 'TAMBAH WAKTU (DI KASIR)' : 'TAMBAH WAKTU'}
                             </button>
                         )}
                         {/* Action icon row */}
@@ -1005,24 +1154,32 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
                             )}
                             {hasPermission('BILLIARD_ORDER') && (
                                 <button
-                                    onClick={() => onOrder(table.id)}
-                                    className={`py-2 rounded-xl flex items-center justify-center transition-all active:scale-[0.95] ${isDark
-                                        ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/10'
-                                        : 'bg-amber-50 hover:bg-amber-100 text-amber-600 border border-amber-100'
+                                    disabled={isSelfServiceTable}
+                                    onClick={() => !isSelfServiceTable && onOrder(table.id)}
+                                    className={`py-2 rounded-xl flex items-center justify-center transition-all ${
+                                        isSelfServiceTable
+                                            ? 'bg-white/[0.02] text-white/15 border border-white/[0.04] cursor-not-allowed'
+                                            : isDark
+                                                ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/10 active:scale-[0.95]'
+                                                : 'bg-amber-50 hover:bg-amber-100 text-amber-600 border border-amber-100 active:scale-[0.95]'
                                         }`}
-                                    title="Pesan Menu"
+                                    title={isSelfServiceTable ? 'Dikunci: Meja QR Mandiri (Pesan F&B wajib via QRIS di HP pelanggan)' : 'Pesan Menu'}
                                 >
                                     <Utensils className="w-3.5 h-3.5" />
                                 </button>
                             )}
                             {hasPermission('BILLIARD_MOVE') && (
                                 <button
-                                    onClick={() => onMove && onMove(table.id)}
-                                    className={`py-2 rounded-xl flex items-center justify-center transition-all active:scale-[0.95] ${isDark
-                                        ? 'bg-white/[0.05] hover:bg-white/[0.10] text-white/30 border border-white/[0.06]'
-                                        : 'bg-slate-50 hover:bg-slate-100 text-slate-400 border border-slate-100'
+                                    disabled={isSelfServiceTable}
+                                    onClick={() => !isSelfServiceTable && onMove && onMove(table.id)}
+                                    className={`py-2 rounded-xl flex items-center justify-center transition-all ${
+                                        isSelfServiceTable
+                                            ? 'bg-white/[0.02] text-white/15 border border-white/[0.04] cursor-not-allowed'
+                                            : isDark
+                                                ? 'bg-white/[0.05] hover:bg-white/[0.10] text-white/30 border border-white/[0.06] active:scale-[0.95]'
+                                                : 'bg-slate-50 hover:bg-slate-100 text-slate-400 border border-slate-100 active:scale-[0.95]'
                                         }`}
-                                    title="Pindah Meja"
+                                    title={isSelfServiceTable ? 'Dikunci: Meja QR Mandiri terikat dengan QR fisik meja' : 'Pindah Meja'}
                                 >
                                     <ArrowLeftRight className="w-3.5 h-3.5" />
                                 </button>
@@ -1166,6 +1323,13 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
                     onSend={handleSendTvMessage}
                 />
             )}
+
+            <TableQrModal
+                tableId={table.id}
+                tableName={table.tableName}
+                isOpen={showQrModal}
+                onClose={() => setShowQrModal(false)}
+            />
         </div >
     );
 };

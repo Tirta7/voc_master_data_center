@@ -23,8 +23,12 @@ import { useAlert } from '@/components/ui/AlertProvider';
 import { useBodyScrollLock } from '@/lib/hooks/useBodyScrollLock';
 import { useLanguage } from '@/context/LanguageContext';
 
-// import { getApiUrl } from '@/utils/urlUtils';
-// const API_URL = getApiUrl();
+function normalizeStation(station?: string | null): string {
+    const s = (station || '').toUpperCase();
+    if (['BDS', 'BAR', 'BARTENDER', 'MINUMAN'].includes(s)) return 'BDS';
+    if (['NONE', 'DIRECT', 'STORE'].includes(s)) return 'NONE';
+    return 'KDS';
+}
 
 export default function BartenderPage() {
     const { user } = useAuth();
@@ -105,7 +109,7 @@ export default function BartenderPage() {
             const station = selectedStationRef.current;
             console.log(`[BDS][Socket] New Order Received:`, data);
             const matchingItems = (data.items || []).filter(
-                (i: any) => i.station?.toUpperCase() === station?.toUpperCase()
+                (i: any) => normalizeStation(i.station) === normalizeStation(station)
             );
 
             if (matchingItems.length > 0) {
@@ -149,7 +153,7 @@ export default function BartenderPage() {
                         return null;
                     }
                     const updatedItems = (o.items || []).map((item: any) => {
-                        if (!data.station || item.station?.toUpperCase() === data.station?.toUpperCase()) {
+                        if (!data.station || normalizeStation(item.station) === normalizeStation(data.station)) {
                             return { ...item, status: data.status === 'READY' ? 'DONE' : data.status };
                         }
                         return item;
@@ -192,7 +196,7 @@ export default function BartenderPage() {
                 return { ...o, items: newItems };
             }).filter(Boolean) as any[]);
 
-            if (audioEnabledRef.current && itemStation === station) {
+            if (audioEnabledRef.current && normalizeStation(itemStation) === normalizeStation(station)) {
                 playBeep(true);
                 setTimeout(() => stopBeep(), 1000);
                 const location = data.tableName || 'MEJA';
@@ -206,7 +210,7 @@ export default function BartenderPage() {
             const station = selectedStationRef.current;
             console.log('[BDS][Socket] Cancellation Requested:', data);
             const itemFoundInStation = ordersRef.current.some(o =>
-                (o.items || []).some((i: any) => i.id === data.id && i.station?.toUpperCase() === station?.toUpperCase())
+                (o.items || []).some((i: any) => i.id === data.id && normalizeStation(i.station) === normalizeStation(station))
             );
 
             setOrders((prev) => prev.map(o => {
@@ -220,7 +224,7 @@ export default function BartenderPage() {
                 return o;
             }));
 
-            if (data.station?.toUpperCase() === station && itemFoundInStation) {
+            if (normalizeStation(data.station) === normalizeStation(station) && itemFoundInStation) {
                 const location = data.tableName || (data.tableId ? `Meja ${data.tableId}` : 'Pesanan Tanpa Meja');
                 const alertText = `PERHATIAN! ADA PERMINTAAN BATAL DI ${location}. MENU: ${data.itemName}. HARAP TINDAK LANJUTI SEGERA.`;
                 setCancellationAlert({ ...data, alertText });
@@ -273,7 +277,7 @@ export default function BartenderPage() {
             // We KEEP full items to preserve cross-station status visibility
             const filteredOrders = res.data.filter((order: any) =>
                 (order.items || []).some((i: any) => 
-                    i.station?.toUpperCase() === selectedStationRef.current?.toUpperCase() && 
+                    normalizeStation(i.station) === normalizeStation(selectedStationRef.current) && 
                     !['DONE', 'CANCELLED'].includes(i.status?.toUpperCase() || '')
                 )
             );
@@ -288,7 +292,7 @@ export default function BartenderPage() {
             const res = await axios.get(`/cafe/orders/history`);
             // Keeping all items for history logic, but will filter in UI
             const filteredHistory = res.data.filter((order: any) =>
-                (order.items || []).some((i: any) => i.station?.toUpperCase() === selectedStationRef.current?.toUpperCase())
+                (order.items || []).some((i: any) => normalizeStation(i.station) === normalizeStation(selectedStationRef.current))
             ).sort((a: any, b: any) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
             setHistoryOrders(filteredHistory);
             fetchStationSummary();
@@ -317,7 +321,7 @@ export default function BartenderPage() {
             const s = item.status?.toUpperCase();
             if (s === 'DONE' || s === 'CANCELLED') return;
             // Extra safety: only aggregate current station items
-            if (item.station && item.station?.toUpperCase() !== selectedStationRef.current?.toUpperCase()) return;
+            if (item.station && normalizeStation(item.station) !== normalizeStation(selectedStationRef.current)) return;
 
             const isInProcessingFamily = ['PROCESSING', 'CANCEL_REQUESTED', 'CANCEL_REJECTED'].includes(s);
             const isReadyToFinish = s === 'PROCESSING'; // Only pure PROCESSING can be finished
@@ -1089,7 +1093,7 @@ export default function BartenderPage() {
                                                         {order.status === 'MIXING' ? 'MIXING' : order.status}
                                                     </span>
                                                     {(() => {
-                                                        const kdsItems = (order.items || []).filter((i: any) => i.station?.toUpperCase() === 'KDS');
+                                                        const kdsItems = (order.items || []).filter((i: any) => normalizeStation(i.station) === 'KDS');
                                                         if (kdsItems.length === 0) return null;
                                                         const kdsDone = kdsItems.every((i: any) => i.status === 'DONE');
                                                         const kdsRemaining = kdsItems.filter((i: any) => i.status !== 'DONE').length;
@@ -1125,7 +1129,7 @@ export default function BartenderPage() {
 
                                         {/* Item List */}
                                         <div className="flex-1 space-y-4 mb-8">
-                                            {(order.items || []).filter((i: any) => i.station?.toUpperCase() === selectedStation?.toUpperCase()).map((item: any, idx: number) => (
+                                            {(order.items || []).filter((i: any) => normalizeStation(i.station) === normalizeStation(selectedStation)).map((item: any, idx: number) => (
                                                 <div key={idx} className={`group/item flex flex-col gap-1.5 p-2 rounded-2xl transition-all ${item.status === 'CANCEL_REQUESTED' ? 'bg-red-500/20 animate-pulse border border-red-500/50' : ''}`}>
                                                     <div className="flex justify-between items-center gap-4">
                                                         <div className="flex items-center gap-4">
@@ -1192,7 +1196,7 @@ export default function BartenderPage() {
                                                 const hasPendingCancel = (order.items || []).some((i: any) => i.status === 'CANCEL_REQUESTED');
                                                 
                                                 // Calculate station-specific status
-                                                const stationItems = (order.items || []).filter((i: any) => i.station?.toUpperCase() === selectedStation?.toUpperCase());
+                                                const stationItems = (order.items || []).filter((i: any) => normalizeStation(i.station) === normalizeStation(selectedStation));
                                                 const allStationDone = stationItems.length > 0 && stationItems.every((i: any) => ['DONE', 'CANCELLED'].includes(i.status?.toUpperCase() || ''));
                                                 const hasStationProcessing = stationItems.some((i: any) => ['PROCESSING', 'CANCEL_REQUESTED', 'CANCEL_REJECTED'].includes(i.status?.toUpperCase() || ''));
                                                 
@@ -1371,7 +1375,7 @@ export default function BartenderPage() {
                                         </div>
 
                                         <div className="space-y-2 flex-1 border-t border-white/5 pt-4 mt-2">
-                                            {(order.items || []).filter((item: any) => item.station === selectedStation).map((item: any, i: number) => (
+                                            {(order.items || []).filter((item: any) => normalizeStation(item.station) === normalizeStation(selectedStation)).map((item: any, i: number) => (
                                                 <div key={i} className="flex justify-between items-start text-xs">
                                                     <span className="text-slate-400 font-bold leading-snug">{item.name}</span>
                                                     <span className="font-black text-slate-200 bg-white/5 px-2 py-0.5 rounded-lg ml-3 whitespace-nowrap">x{item.quantity}</span>

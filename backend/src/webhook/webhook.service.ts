@@ -7,14 +7,17 @@ import {
   forwardRef,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Repository, Not } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
-import { Transaction, TransactionStatus } from '../transaction/entities/transaction.entity';
+import { Transaction, TransactionStatus, TransactionType } from '../transaction/entities/transaction.entity';
 import { Table, TableStatus } from '../billiard/entities/table.entity';
 import { CafeTable, CafeTableStatus } from '../cafe-table/entities/cafe-table.entity';
+import { OrderItem } from '../cafe/entities/order-item.entity';
 import { TransactionService } from '../transaction/transaction.service';
 import { SettingsService } from '../settings/settings.service';
 import { EventsGateway } from '../socket/events.gateway';
+import { BilliardService } from '../billiard/billiard.service';
+import { CafeService } from '../cafe/cafe.service';
 
 export class PaymentNotificationDto {
   provider?: string;
@@ -43,6 +46,10 @@ export class WebhookService {
     private readonly settingsService: SettingsService,
     @Inject(forwardRef(() => EventsGateway))
     private readonly eventsGateway: EventsGateway,
+    @Inject(forwardRef(() => BilliardService))
+    private readonly billiardService: BilliardService,
+    @Inject(forwardRef(() => CafeService))
+    private readonly cafeService: CafeService,
     private readonly configService: ConfigService,
   ) {}
 
@@ -135,6 +142,29 @@ export class WebhookService {
       `[Webhook Notification] Processing: Rp ${amount.toLocaleString('id-ID')} via ${sourceName} [${provider}]`,
     );
 
+    // Helper untuk mengekstrak metadata order self-service dari berbagai struktur penyimpanan
+    const extractSelfServiceMeta = (tx: Transaction) => {
+      const pDetails = tx.paymentDetails;
+      const bDetails = tx.billingDetails;
+
+      const selfBukaMeja =
+        (Array.isArray(pDetails) ? pDetails.find((p: any) => p?.selfService) : (pDetails as any)?.selfService ? pDetails : null) ||
+        (Array.isArray(bDetails) ? bDetails.find((b: any) => b?.selfService) : (bDetails as any)?.selfService ? bDetails : null) ||
+        (tx.remarks && tx.remarks.includes('[SELF-SERVICE QRIS]') ? { selfService: true, packageName: tx.fareName } : null);
+
+      const selfExtend =
+        (bDetails as any)?.pendingSelfServiceExtend ||
+        (Array.isArray(pDetails) ? pDetails.find((p: any) => p?.selfExtendMeta) : (pDetails as any)?.selfExtendMeta);
+
+      const selfCafe =
+        (bDetails as any)?.pendingSelfServiceCafe ||
+        (Array.isArray(pDetails) ? pDetails.find((p: any) => p?.selfServiceCafe) : (pDetails as any)?.selfServiceCafe);
+
+      const selfBill = (bDetails as any)?.pendingSelfServiceBillPayment;
+
+      return { selfBukaMeja, selfExtend, selfCafe, selfBill };
+    };
+
     // 3. Cari Transaksi yang Sedang Menunggu Pembayaran
     const candidates = await this.transactionRepository.find({
       where: [
@@ -155,52 +185,161 @@ export class WebhookService {
 
     let matchedTx: Transaction | null = null;
 
-    // A. Cek kandidat yang nominal sisa / totalnya persis sama dengan amount
-    const matchingList: { tx: Transaction; remaining: number; isWaiting: boolean }[] = [];
-
+    // 🛡️ PRIORITAS 1: Cocokkan Transaksi Self-Service QRIS (Buka Meja, Extend, F&B, Pelunasan Tagihan)
+    // Transaksi self-service memiliki nominal QRIS eksak (termasuk kode unik) yang tidak boleh diubah transien.
     for (const tx of candidates) {
-      // Pastikan transient totals sudah dihitung jika meja masih aktif
-      try {
-        await this.transactionService.calculateTransientTotals(tx);
-      } catch {}
+      const { selfBukaMeja, selfExtend, selfCafe, selfBill } = extractSelfServiceMeta(tx);
 
-      const grandTotal = Math.round(Number(tx.grandTotal || 0));
-      const paidAmount = Math.round(Number(tx.paidAmount || 0));
-      const remaining = Math.max(0, grandTotal - paidAmount);
+      // 1. Cek Self-Service Buka Meja
+      if (selfBukaMeja) {
+        const meta = selfBukaMeja as any;
+        const calculatedWithUnique = meta?.charges?.total != null
+          ? Number(meta.charges.total) + Number(meta.uniqueCode || 0)
+          : null;
+        const expectedAmt = Math.round(Number(
+          meta?.amount ?? meta?.finalAmount ?? calculatedWithUnique ?? tx.grandTotal ?? 0
+        ));
+        if (expectedAmt === amount) {
+          matchedTx = tx;
+          this.logger.log(
+            `[Webhook Notification] 🎯 MATCH SELF-SERVICE BUKA MEJA! Meja: ${tx.table?.tableName || tx.tableId} | TX #${tx.invoiceNumber} -> Rp ${amount}`,
+          );
+          break;
+        }
+      }
 
-      const isMatch = remaining === amount || (remaining === 0 && grandTotal === amount);
-      if (isMatch) {
-        const isWaiting =
-          tx.table?.status === TableStatus.WAITING_PAYMENT ||
-          tx.cafeTable?.status === CafeTableStatus.OCCUPIED;
-        matchingList.push({ tx, remaining, isWaiting });
+      // 2. Cek Pending Self-Service Extend
+      if (selfExtend && Math.round(Number(selfExtend.amount || 0)) === amount) {
+        matchedTx = tx;
+        this.logger.log(
+          `[Webhook Notification] 🎯 MATCH SELF-SERVICE EXTEND! Meja: ${tx.table?.tableName || tx.tableId} | TX #${tx.invoiceNumber} -> Rp ${amount}`,
+        );
+        break;
+      }
+
+      // 3. Cek Pending Self-Service Cafe
+      if (selfCafe && Math.round(Number(selfCafe.amount || 0)) === amount) {
+        matchedTx = tx;
+        this.logger.log(
+          `[Webhook Notification] 🎯 MATCH SELF-SERVICE F&B! Meja: ${tx.table?.tableName || tx.tableId} | TX #${tx.invoiceNumber} -> Rp ${amount}`,
+        );
+        break;
+      }
+
+      // 4. Cek Pending Self-Service Bill Payment
+      if (selfBill && Math.round(Number(selfBill.amount || 0)) === amount) {
+        matchedTx = tx;
+        this.logger.log(
+          `[Webhook Notification] 🎯 MATCH SELF-SERVICE BILL SETTLEMENT! Meja: ${tx.table?.tableName || tx.tableId} | TX #${tx.invoiceNumber} -> Rp ${amount}`,
+        );
+        break;
       }
     }
 
-    if (matchingList.length > 0) {
-      const activeTx = (this.eventsGateway as any)?.activeBillingTx;
-      const isFreshActive = activeTx && (Date.now() - activeTx.updatedAt < 300_000); // 5 menit terakhir
+    // 🛡️ PRIORITAS 2: Cek pending self-service F&B / Extend pada meja yang sedang aktif bermain (Unified Billing)
+    if (!matchedTx) {
+      try {
+        const activeTableTxs = await this.transactionRepository.find({
+          where: {
+            table: {
+              status: Not(TableStatus.AVAILABLE),
+            },
+          },
+          relations: [
+            'table',
+            'cafeTable',
+            'orderItems',
+            'orderItems.menuItem',
+            'payments',
+            'member',
+          ],
+          order: { updatedAt: 'DESC' },
+          take: 30,
+        });
 
-      // Prioritaskan meja yang sedang aktif dibuka di kasir/CFD, lalu status WAITING_PAYMENT, lalu yang paling baru
-      matchingList.sort((a, b) => {
-        if (isFreshActive && activeTx) {
-          const aIsActive =
-            (activeTx.transactionId && a.tx.id === activeTx.transactionId) ||
-            (activeTx.tableId && a.tx.tableId === activeTx.tableId);
-          const bIsActive =
-            (activeTx.transactionId && b.tx.id === activeTx.transactionId) ||
-            (activeTx.tableId && b.tx.tableId === activeTx.tableId);
-          if (aIsActive && !bIsActive) return -1;
-          if (!aIsActive && bIsActive) return 1;
+        for (const tx of activeTableTxs) {
+          const { selfExtend, selfCafe, selfBill } = extractSelfServiceMeta(tx);
+          if (selfCafe && Math.round(Number(selfCafe.amount || 0)) === amount) {
+            matchedTx = tx;
+            this.logger.log(
+              `[Webhook Notification] 🎯 MATCH UNIFIED F&B! Meja: ${tx.table?.tableName} | TX #${tx.invoiceNumber} -> Rp ${amount}`,
+            );
+            break;
+          }
+          if (selfExtend && Math.round(Number(selfExtend.amount || 0)) === amount) {
+            matchedTx = tx;
+            this.logger.log(
+              `[Webhook Notification] 🎯 MATCH UNIFIED EXTEND! Meja: ${tx.table?.tableName} | TX #${tx.invoiceNumber} -> Rp ${amount}`,
+            );
+            break;
+          }
+          if (selfBill && Math.round(Number(selfBill.amount || 0)) === amount) {
+            matchedTx = tx;
+            this.logger.log(
+              `[Webhook Notification] 🎯 MATCH UNIFIED BILL SETTLEMENT! Meja: ${tx.table?.tableName} | TX #${tx.invoiceNumber} -> Rp ${amount}`,
+            );
+            break;
+          }
         }
-        if (a.isWaiting && !b.isWaiting) return -1;
-        if (!a.isWaiting && b.isWaiting) return 1;
-        return (
-          new Date(b.tx.updatedAt || b.tx.createdAt).getTime() -
-          new Date(a.tx.updatedAt || a.tx.createdAt).getTime()
-        );
-      });
-      matchedTx = matchingList[0].tx;
+      } catch (e: any) {
+        this.logger.error(`Error checking unified pending transactions: ${e.message}`);
+      }
+    }
+
+    // PRIORITAS 3: Cek kandidat reguler POS kasir
+    if (!matchedTx) {
+      const matchingList: { tx: Transaction; remaining: number; isWaiting: boolean }[] = [];
+
+      for (const tx of candidates) {
+        const { selfBukaMeja, selfExtend, selfCafe, selfBill } = extractSelfServiceMeta(tx);
+        const isSelfServiceOrder = Boolean(selfBukaMeja || selfExtend || selfCafe || selfBill);
+
+        // Pastikan transient totals HANYA dihitung untuk transaksi billiard aktif reguler kasir.
+        // Transaksi self-service QRIS TIDAK BOLEH dihitung ulang transien karena nominalnya fixed.
+        if (tx.type !== TransactionType.CAFE && !isSelfServiceOrder) {
+          try {
+            await this.transactionService.calculateTransientTotals(tx);
+          } catch {}
+        }
+
+        const grandTotal = Math.round(Number(tx.grandTotal || 0));
+        const paidAmount = Math.round(Number(tx.paidAmount || 0));
+        const remaining = Math.max(0, grandTotal - paidAmount);
+
+        const isMatch = remaining === amount || (remaining === 0 && grandTotal === amount);
+        if (isMatch) {
+          const isWaiting =
+            tx.table?.status === TableStatus.WAITING_PAYMENT ||
+            tx.cafeTable?.status === CafeTableStatus.OCCUPIED;
+          matchingList.push({ tx, remaining, isWaiting });
+        }
+      }
+
+      if (matchingList.length > 0) {
+        const activeTx = (this.eventsGateway as any)?.activeBillingTx;
+        const isFreshActive = activeTx && (Date.now() - activeTx.updatedAt < 300_000); // 5 menit terakhir
+
+        // Prioritaskan meja yang sedang aktif dibuka di kasir/CFD, lalu status WAITING_PAYMENT, lalu yang paling baru
+        matchingList.sort((a, b) => {
+          if (isFreshActive && activeTx) {
+            const aIsActive =
+              (activeTx.transactionId && a.tx.id === activeTx.transactionId) ||
+              (activeTx.tableId && a.tx.tableId === activeTx.tableId);
+            const bIsActive =
+              (activeTx.transactionId && b.tx.id === activeTx.transactionId) ||
+              (activeTx.tableId && b.tx.tableId === activeTx.tableId);
+            if (aIsActive && !bIsActive) return -1;
+            if (!aIsActive && bIsActive) return 1;
+          }
+          if (a.isWaiting && !b.isWaiting) return -1;
+          if (!a.isWaiting && b.isWaiting) return 1;
+          return (
+            new Date(b.tx.updatedAt || b.tx.createdAt).getTime() -
+            new Date(a.tx.updatedAt || a.tx.createdAt).getTime()
+          );
+        });
+        matchedTx = matchingList[0].tx;
+      }
     }
 
     // 4. Jika Transaksi Cocok Ditemukan
@@ -209,21 +348,164 @@ export class WebhookService {
         `[Webhook Notification] ✅ MATCH FOUND! TX #${matchedTx.invoiceNumber} (ID: ${matchedTx.id}) -> Rp ${amount}`,
       );
 
+      // ── EKSTRAKSI METADATA ORDER SELF-SERVICE ──
+      const {
+        selfBukaMeja: selfMeta,
+        selfCafe: selfCafeMeta,
+        selfExtend: selfExtendMeta,
+        selfBill: selfBillMeta,
+      } = extractSelfServiceMeta(matchedTx);
+
+      let cafeOrderProcessed = false;
+      let orderedItemIds: number[] = [];
+
+      if (selfCafeMeta && matchedTx.tableId) {
+        try {
+          this.logger.log(
+            `[Self-Service F&B Auto-Dispatch] Dispatching F&B order for Meja #${matchedTx.tableId} (TRX #${matchedTx.id}) to Kitchen/Bar before payment finalization...`,
+          );
+
+          orderedItemIds = await this.cafeService.processOrder(
+            selfCafeMeta.items,
+            matchedTx.tableId,
+            matchedTx.id,
+            matchedTx.createdByUserId || 1,
+            'Self-Service QRIS',
+          );
+
+          // Safeguard: jika orderedItemIds kosong, cari item unpaid terbaru untuk transaksi ini
+          if (!orderedItemIds || orderedItemIds.length === 0) {
+            const OrderItemEntity = this.transactionRepository.manager.getRepository(OrderItem);
+            const freshItems = await OrderItemEntity.find({
+              where: { transactionId: matchedTx.id, isPaid: false },
+              order: { id: 'DESC' },
+              take: selfCafeMeta.items?.length || 10,
+            });
+            orderedItemIds = freshItems.map((i) => i.id);
+          }
+
+          cafeOrderProcessed = true;
+
+          this.logger.log(
+            `[Self-Service F&B Auto-Dispatch] ✅ Pesanan F&B berhasil diteruskan ke Dapur (KDS) & Bar (BDS)! Items: ${orderedItemIds.join(', ')}`,
+          );
+        } catch (fnbErr: any) {
+          this.logger.error(
+            `[Self-Service F&B Auto-Dispatch] ❌ Gagal meneruskan order ke dapur: ${fnbErr?.message || fnbErr}`,
+          );
+        }
+      }
+
+      let extendExecuted = false;
+      if (selfExtendMeta && matchedTx.tableId) {
+        try {
+          this.logger.log(
+            `[Self-Service Extend] Extending Meja #${matchedTx.tableId} (+${selfExtendMeta.durationMinutes} mins) for ${matchedTx.customerName || 'Pelanggan'} BEFORE payment finalization...`,
+          );
+
+          await this.billiardService.extendSession(
+            matchedTx.tableId,
+            selfExtendMeta.durationMinutes,
+            selfExtendMeta.packageId,
+            'Self-Service QRIS',
+            true, // ignoreConflict
+          );
+          extendExecuted = true;
+
+          // Re-fetch matchedTx to ensure latest grandTotal and billingDetails are used in processPayment
+          const updatedTx = await this.transactionRepository.findOne({
+            where: { id: matchedTx.id },
+            relations: ['member', 'table', 'table.categoryRelation', 'cafeTable', 'payments'],
+          });
+          if (updatedTx) {
+            matchedTx = updatedTx;
+          }
+
+          this.logger.log(
+            `[Self-Service Extend] ✅ Meja #${matchedTx.tableId} BERHASIL DIPERPANJANG OTOMATIS (+${selfExtendMeta.durationMinutes}m)! GrandTotal now: ${matchedTx.grandTotal}`,
+          );
+        } catch (extErr: any) {
+          this.logger.error(
+            `[Self-Service Extend] ❌ Gagal extend meja sebelum pembayaran: ${extErr?.message || extErr}`,
+          );
+        }
+      }
+
+      // Tentukan label cerdas untuk sumber transaksi (QR Mandiri vs Kasir)
+      let smartPaymentNote = `Auto-Lunas Webhook (${sourceName})`;
+
+      if (selfBillMeta) {
+        smartPaymentNote = `QRIS Mandiri - Pelunasan Tagihan Meja`;
+      } else if (selfExtendMeta) {
+        smartPaymentNote = `QRIS Mandiri - Tambah Waktu (+${selfExtendMeta.durationMinutes}m)`;
+      } else if (selfCafeMeta) {
+        smartPaymentNote = `QRIS Mandiri - Pesan F&B`;
+      } else if (selfMeta || (matchedTx.remarks && matchedTx.remarks.includes('[SELF-SERVICE QRIS]'))) {
+        smartPaymentNote = `QRIS Mandiri - Buka Meja`;
+      }
+
+      // 🛡️ ACCURATE SETTLEMENT AMOUNT:
+      // Untuk order self-service QRIS (buka meja atau extend waktu atau pelunasan tagihan), nominal yang dikreditkan
+      // ke invoice pelanggan HANYA harga paket riil (charges.total atau basePrice atau billAmount), BUKAN transfer bank + kode unik (uniqueCode).
+      // Kode unik hanya token verifikasi mutasi bank, bukan saldo lebih milik pelanggan.
+      let settlementAmount = amount;
+      if (selfBillMeta) {
+        settlementAmount = Number(
+          selfBillMeta.billAmount ?? (amount - (selfBillMeta.uniqueCode || 0))
+        );
+      } else if (selfExtendMeta) {
+        settlementAmount = Number(
+          selfExtendMeta.charges?.total ??
+          selfExtendMeta.basePrice ??
+          (amount - (selfExtendMeta.uniqueCode || 0))
+        );
+      } else if (selfMeta) {
+        settlementAmount = Number(
+          selfMeta.charges?.total ??
+          selfMeta.basePrice ??
+          (amount - (selfMeta.uniqueCode || 0))
+        );
+      }
+
       // Jalankan pelunasan transaksi
       const paymentMethodRecord = sourceName || `${provider} ${methodType}`;
-      const payResult = await this.transactionService.processPayment(
-        matchedTx.id,
-        {
-          amount: amount,
-          method: paymentMethodRecord,
-          payer:
-            matchedTx.customerName ||
-            matchedTx.member?.name ||
-            'Pelanggan',
-          note: `Auto-Lunas Webhook (${sourceName})`,
-        },
-        1, // System / Admin ID
-      );
+      let payResult: Transaction;
+
+      if (cafeOrderProcessed && orderedItemIds.length > 0) {
+        // 🛡️ SEGREGATED BILLING: Pelanggan hanya membayar pesanan F&B ini.
+        // Sewa billiard (jika ada yang belum dibayar kasir) TIDAK IKUT LUNAS.
+        this.logger.log(
+          `[Self-Service F&B Segregation] Settling ONLY F&B order items (${orderedItemIds.join(',')}) for Meja #${matchedTx.tableId}. Billiard rental remains UNTOUCHED.`,
+        );
+
+        payResult = await this.transactionService.processMultiPayerPayment(
+          matchedTx.id,
+          {
+            orderItemIds: orderedItemIds,
+            payerName: matchedTx.customerName || selfCafeMeta.customerName || 'Pelanggan (QRIS)',
+            paymentMethod: paymentMethodRecord,
+            billiardPortion: 0, // 🛡️ JANGAN sentuh atau lunaskan sewa billiard meja!
+          },
+          1, // System / Admin ID
+        );
+      } else {
+        // Normal payment (Full table checkout, pure cafe, atau sewa billiard meja)
+        payResult = await this.transactionService.processPayment(
+          matchedTx.id,
+          {
+            amount: settlementAmount,
+            tenderedAmount: amount,
+            method: paymentMethodRecord,
+            payer:
+              matchedTx.customerName ||
+              matchedTx.member?.name ||
+              'Pelanggan',
+            note: smartPaymentNote,
+            billiardPortion: selfExtendMeta ? settlementAmount : undefined,
+          },
+          1, // System / Admin ID
+        );
+      }
 
       const tableName =
         matchedTx.table?.tableName ||
@@ -233,6 +515,11 @@ export class WebhookService {
         matchedTx.customerName ||
         matchedTx.member?.name ||
         'Pelanggan';
+
+      const actualRemaining = Math.max(
+        0,
+        Number(payResult.grandTotal || 0) - Number(payResult.paidAmount || 0),
+      );
 
       const socketPayload = {
         transactionId: matchedTx.id,
@@ -249,16 +536,111 @@ export class WebhookService {
         source_name: sourceName,
         method: methodType,
         transaction: payResult,
-        status: 'PAID',
-        paidAmount: amount,
+        status: payResult.status,
+        paidAmount: payResult.paidAmount,
+        remaining: actualRemaining,
         timestamp: new Date().toISOString(),
       };
 
-      // ── TRIGGER REAL-TIME KE LAYAR KASIR & CFD ───────────────────────
+      // ── AUTO-START MEJA UNTUK CUSTOMER SELF-SERVICE (DILAKUKAN TERLEBIH DAHULU AGAR 0 DELAY DI KASIR) ──
+      let startedTable: Table | null = null;
+      if (selfMeta && matchedTx.tableId) {
+        try {
+          const selfServiceDetails = selfMeta;
+          const targetTable = await this.tableRepository.findOne({
+            where: { id: matchedTx.tableId },
+          });
+
+          if (targetTable && targetTable.status === TableStatus.AVAILABLE) {
+            const packageIdToStart = selfServiceDetails.packageId || matchedTx.packageId || (matchedTx as any).billiardPackageId;
+            const durationToStart = selfServiceDetails.durationMinutes || 60;
+
+            this.logger.log(
+              `[Self-Service Auto-Start] Auto-starting Meja ${targetTable.tableName} (ID: ${targetTable.id}) for Customer: ${customerName} (Package: #${packageIdToStart}, ${durationToStart}m)`,
+            );
+
+            await this.billiardService.startSession(
+              targetTable.id,
+              'prepaid',
+              durationToStart,
+              customerName,
+              packageIdToStart,
+              undefined,
+              undefined,
+              matchedTx.createdByUserId || 1,
+              'Self-Service QRIS',
+              undefined,
+              undefined,
+              undefined,
+              matchedTx.id,
+            );
+
+            startedTable = await this.tableRepository.findOne({
+              where: { id: targetTable.id },
+              relations: ['categoryRelation'],
+            });
+            if (startedTable) {
+              await this.billiardService.attachTransactionData(startedTable);
+              await this.billiardService.clearAllTablesCache();
+              // Emit ke kedua gateway dengan event tableUpdate (huruf besar U) yang didengar oleh RealtimeDataContext
+              try {
+                this.eventsGateway.server.emit('tableUpdate', startedTable);
+                this.eventsGateway.server.emit('table_update', startedTable);
+              } catch {}
+            }
+
+            this.logger.log(
+              `[Self-Service Auto-Start] ✅ Meja ${targetTable.tableName} BERHASIL MENYALA OTOMATIS!`,
+            );
+          } else {
+            this.logger.warn(
+              `[Self-Service Auto-Start] Meja ${targetTable?.tableName} tidak berstatus AVAILABLE (status: ${targetTable?.status}), sesi tidak otomatis di-start.`,
+            );
+          }
+        } catch (autoStartErr: any) {
+          this.logger.error(
+            `[Self-Service Auto-Start] ❌ Gagal auto-start meja: ${autoStartErr?.message || autoStartErr}`,
+          );
+        }
+      }
+
+      // ── AUTO-EXTEND WAKTU BERMAIN UNTUK CUSTOMER SELF-SERVICE (FALLBACK) ────────
+      if (!extendExecuted && selfExtendMeta && matchedTx.tableId) {
+        try {
+          this.logger.log(
+            `[Self-Service Extend] Fallback Extending Meja #${matchedTx.tableId} (+${selfExtendMeta.durationMinutes} mins) for ${customerName}...`,
+          );
+
+          await this.billiardService.extendSession(
+            matchedTx.tableId,
+            selfExtendMeta.durationMinutes,
+            selfExtendMeta.packageId,
+            'Self-Service QRIS',
+            true, // ignoreConflict
+          );
+
+          this.logger.log(
+            `[Self-Service Extend] ✅ Meja #${matchedTx.tableId} BERHASIL DIPERPANJANG OTOMATIS (+${selfExtendMeta.durationMinutes}m)!`,
+          );
+        } catch (extErr: any) {
+          this.logger.error(
+            `[Self-Service Extend] ❌ Gagal extend meja: ${extErr?.message || extErr}`,
+          );
+        }
+      }
+
+      // ── TRIGGER REAL-TIME KE LAYAR KASIR, CFD & CUSTOMER ─────────────
+      // Dipancarkan SETELAH startSession tuntas agar saat browser kasir me-refetch data meja,
+      // meja sudah 100% berstatus IN_USE (tidak ada jeda/delay lagi)
       try {
-        // Layar Kasir: Tutup modal & trigger auto-print
         this.eventsGateway.server.emit('payment_webhook_received', socketPayload);
         this.eventsGateway.server.emit('payment_notification_success', socketPayload);
+        this.eventsGateway.server.emit('self_service_order_paid', {
+          ...socketPayload,
+          tableId: matchedTx.tableId,
+          publicToken: startedTable?.publicToken || matchedTx.table?.publicToken,
+          sessionSecret: startedTable?.activeSessionSecret || selfMeta?.sessionSecret,
+        });
 
         // Layar CFD: Tampilkan animasi centang hijau besar + putar audio konfirmasi
         this.eventsGateway.server.emit('cfd_payment_success', socketPayload);
@@ -266,12 +648,52 @@ export class WebhookService {
         // Update state display CFD agar sinkron
         this.eventsGateway.server.emit('billing_payment_state', {
           ...socketPayload,
-          remaining: 0,
-          paidAmount: amount,
-          status: 'PAID',
+          remaining: socketPayload.remaining,
+          paidAmount: socketPayload.paidAmount,
+          status: socketPayload.status,
         });
       } catch (err: any) {
         this.logger.error(`Failed to emit socket events: ${err?.message || err}`);
+      }
+
+      // ── BERSIHKAN PENDING SELF-SERVICE FLAGS SETELAH PELUNASAN ────────
+      try {
+        const freshTx = await this.transactionRepository.findOne({ where: { id: matchedTx.id } });
+        if (freshTx?.billingDetails) {
+          let detailsChanged = false;
+          if (freshTx.billingDetails.pendingSelfServiceCafe) {
+            delete freshTx.billingDetails.pendingSelfServiceCafe;
+            detailsChanged = true;
+          }
+          if (freshTx.billingDetails.pendingSelfServiceExtend) {
+            delete freshTx.billingDetails.pendingSelfServiceExtend;
+            detailsChanged = true;
+          }
+          if (freshTx.billingDetails.pendingSelfServiceBillPayment) {
+            delete freshTx.billingDetails.pendingSelfServiceBillPayment;
+            detailsChanged = true;
+          }
+          if (detailsChanged) {
+            await this.transactionRepository.save(freshTx);
+          }
+        }
+
+        // Broadcast status meja ter-update lengkap dengan item F&B / durasi baru ke kasir & client
+        if (matchedTx.tableId) {
+          const freshTable = await this.tableRepository.findOne({
+            where: { id: matchedTx.tableId },
+            relations: ['categoryRelation'],
+          });
+          if (freshTable) {
+            await this.billiardService.attachTransactionData(freshTable);
+            await this.billiardService.clearAllTablesCache();
+            this.eventsGateway.server.emit('tableUpdate', freshTable);
+            this.eventsGateway.server.emit('table_update', freshTable);
+            this.eventsGateway.server.emit('table_updated', freshTable);
+          }
+        }
+      } catch (cleanErr: any) {
+        this.logger.error(`Error cleaning pending flags or broadcasting table: ${cleanErr?.message || cleanErr}`);
       }
 
       return {

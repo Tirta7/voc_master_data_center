@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
-import { Plus, Trash2, Edit2, Tag, Clock, Save, DollarSign, List, ShieldCheck, Timer, Info, AlertCircle, CalendarOff, CalendarDays, CheckCircle2, Calendar, FileSpreadsheet } from 'lucide-react';
+import { Plus, Trash2, Edit2, Tag, Clock, Save, DollarSign, List, ShieldCheck, Timer, Info, AlertCircle, CalendarOff, CalendarDays, CheckCircle2, Calendar, FileSpreadsheet, QrCode } from 'lucide-react';
 import { getBusinessDayCode } from '@/utils/dateUtils';
 import { formatSlotDays, fmtSlotTime, isSlotValidToday } from '@/utils/slotUtils';
 import InputField from '@/components/ui/InputField';
@@ -31,6 +31,7 @@ export default function BilliardPricingPage() {
         tableCategory: 'REGULAR' | 'VIP' | 'PS_REGULAR' | 'PS_VIP';
         durationMinutes: number;
         price: number;
+        qrisPrice?: number | null;
         useNormalPriceForExtension?: boolean;
         isActive?: boolean;
         timeSlots?: { start: string; end: string; price: number; discountPercentage?: number; discountNominal?: number; validDays?: string[] }[];
@@ -40,6 +41,7 @@ export default function BilliardPricingPage() {
         tableCategory: 'REGULAR',
         durationMinutes: 120,
         price: 0,
+        qrisPrice: null,
         useNormalPriceForExtension: false,
         isActive: true,
         timeSlots: [],
@@ -168,6 +170,7 @@ export default function BilliardPricingPage() {
             tableCategory: 'REGULAR',
             durationMinutes: 120,
             price: 0,
+            qrisPrice: null,
             useNormalPriceForExtension: false,
             isActive: true,
             timeSlots: []
@@ -196,7 +199,8 @@ export default function BilliardPricingPage() {
             type: pkg.type === 'PLAYTIME' ? 'hourly' : (pkg.type === 'DURATION' ? 'fixed' : (pkg.type === 'hourly' ? 'hourly' : 'fixed')),
             tableCategory: catName,
             durationMinutes: pkg.durationMinutes || 120,
-            price: Number(pkg.price),
+            price: Number(pkg.price || 0),
+            qrisPrice: pkg.qrisPrice !== null && pkg.qrisPrice !== undefined ? Number(pkg.qrisPrice) : null,
             useNormalPriceForExtension: !!pkg.useNormalPriceForExtension,
             isActive: pkg.isActive ?? true,
             timeSlots,
@@ -865,6 +869,68 @@ export default function BilliardPricingPage() {
                                     </div>
                                 </div>
 
+                                {/* TARIF RENTAL (NORMAL VS QRIS) */}
+                                <div className="bg-white p-5 rounded-3xl border border-slate-200/80 shadow-sm space-y-4">
+                                    <div className="flex items-center justify-between">
+                                        <div>
+                                            <h4 className="text-xs font-black text-slate-800 uppercase tracking-widest flex items-center gap-2">
+                                                <DollarSign className="w-4 h-4 text-indigo-600" />
+                                                Tarif Rental & QRIS Self-Service
+                                            </h4>
+                                            <p className="text-[10px] text-slate-400 font-medium mt-0.5">
+                                                Atur tarif kasir normal dan tarif khusus ketika customer scan QR di meja
+                                            </p>
+                                        </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                        {/* Harga Kasir (Normal) */}
+                                        <div className="space-y-1.5">
+                                            <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex items-center gap-1.5">
+                                                <span>Harga Kasir (Normal)</span>
+                                                <span className="text-rose-500">*</span>
+                                            </label>
+                                            <div className="relative">
+                                                <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-black text-slate-400">Rp</span>
+                                                <InputField
+                                                    label=""
+                                                    type="number"
+                                                    value={formData.price}
+                                                    savedValue={lastSavedPackage?.price}
+                                                    isEditing={!!editingPackageId}
+                                                    required
+                                                    className="w-full pl-10 pr-3 py-2.5 bg-slate-50 focus:bg-white rounded-2xl font-black text-sm text-slate-800 border-2 border-slate-200 focus:border-indigo-500 outline-none transition-all"
+                                                    onChange={(val) => setFormData({ ...formData, price: Number(val || 0) })}
+                                                />
+                                            </div>
+                                            <span className="text-[9px] text-slate-400 font-medium">Tarif standar yang ditagihkan di kasir.</span>
+                                        </div>
+
+                                        {/* Harga QRIS (Self-Service) */}
+                                        <div className="space-y-1.5">
+                                            <label className="text-[10px] font-black text-emerald-700 uppercase tracking-widest flex items-center gap-1.5">
+                                                <QrCode className="w-3.5 h-3.5 text-emerald-600" />
+                                                <span>Harga Khusus QRIS</span>
+                                                <span className="px-1.5 py-0.5 bg-emerald-100 text-emerald-700 rounded text-[8px] font-black">Self-Service</span>
+                                            </label>
+                                            <div className="relative">
+                                                <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-black text-emerald-600">Rp</span>
+                                                <InputField
+                                                    label=""
+                                                    type="number"
+                                                    value={formData.qrisPrice !== null && formData.qrisPrice !== undefined ? formData.qrisPrice : ''}
+                                                    savedValue={lastSavedPackage?.qrisPrice}
+                                                    isEditing={!!editingPackageId}
+                                                    placeholder="Opsional (sama dg kasir)"
+                                                    className="w-full pl-10 pr-3 py-2.5 bg-emerald-50/40 focus:bg-white rounded-2xl font-black text-sm text-emerald-700 border-2 border-emerald-200 focus:border-emerald-500 outline-none transition-all"
+                                                    onChange={(val) => setFormData({ ...formData, qrisPrice: val !== '' ? Number(val) : null })}
+                                                />
+                                            </div>
+                                            <span className="text-[9px] text-emerald-600 font-medium">Jika diisi, harga ini yang tampil saat customer scan QR meja.</span>
+                                        </div>
+                                    </div>
+                                </div>
+
                                 {/* DISCOUNT INFO — sekarang per slot */}
                                 <div className="bg-emerald-50/50 p-3 rounded-2xl border border-emerald-100/50 flex items-start gap-2">
                                     <Tag className="w-3.5 h-3.5 text-emerald-500 mt-0.5 shrink-0" />
@@ -1306,6 +1372,26 @@ export default function BilliardPricingPage() {
                                                     <span className="text-xs font-black">{pkg.durationMinutes} Menit</span>
                                                 </div>
                                             )}
+                                        </div>
+                                    </div>
+
+                                    {/* Normal vs QRIS Price Badge */}
+                                    <div className="grid grid-cols-2 gap-2 bg-slate-50/80 p-2.5 rounded-2xl border border-slate-100">
+                                        <div>
+                                            <div className="text-[8px] font-black text-slate-400 uppercase tracking-widest">Harga Kasir</div>
+                                            <div className="text-xs font-black text-slate-800">Rp {Number(pkg.price || 0).toLocaleString('id-ID')}</div>
+                                        </div>
+                                        <div>
+                                            <div className="text-[8px] font-black text-emerald-600 uppercase tracking-widest flex items-center gap-1">
+                                                <QrCode className="w-2.5 h-2.5" />
+                                                Harga QRIS
+                                            </div>
+                                            <div className="text-xs font-black text-emerald-600">
+                                                {pkg.qrisPrice !== null && pkg.qrisPrice !== undefined && Number(pkg.qrisPrice) > 0
+                                                    ? `Rp ${Number(pkg.qrisPrice).toLocaleString('id-ID')}`
+                                                    : <span className="text-slate-400 font-semibold text-[10px]">Sama Kasir</span>
+                                                }
+                                            </div>
                                         </div>
                                     </div>
 

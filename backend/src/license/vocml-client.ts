@@ -141,6 +141,9 @@ export async function checkLicense({ serverUrl, product, machineId, publicKeyPem
     // walaupun expires_at lebih awal dari sebelumnya (koreksi masa aktif oleh admin).
     // Tidak ada logika "pilih key dengan tanggal paling lama".
     const billing = normalizeBilling(body.billing);
+    const existingCache = readCache(cacheFile);
+    const resolvedTrial = reconcileTrialQuota(body.trial || null, existingCache?.trial || null);
+
     const snap = {
       status: payload.status,
       expiresAt: payload.expires_at || null,
@@ -150,7 +153,7 @@ export async function checkLicense({ serverUrl, product, machineId, publicKeyPem
       daysLeft: typeof payload.days_left === 'number' ? payload.days_left : (typeof body.days_left === 'number' ? body.days_left : null),
       graceDays: payload.grace_days || 0,
       billing,
-      trial: body.trial || null,
+      trial: resolvedTrial,
       uniqueCode: body.unique_code || null,
     };
     writeCache(cacheFile, {
@@ -275,6 +278,85 @@ export async function claimVoucher({ serverUrl, product, machineId, code, apiKey
   } catch (err: any) {
     return { status: 500, ok: false, error: err.message };
   }
+}
+
+/**
+ * Rekonsiliasi kuota sesi/trial antara data server VOCML dan pemakaian lokal.
+ * - Mendukung pembelian kuota parsial (misal sisa 2 + beli 5 => 0/7)
+ * - Saat kuota habis (misal 23/23) lalu beli 5 sesi, hasilnya 0/5 (bukan 0/28)
+ * - Tahan terhadap server VOCML yang mengakumulasi quota (23 -> 28) maupun yang mereset quota (23 -> 5)
+ */
+export function reconcileTrialQuota(serverTrial: any, localTrial: any) {
+  if (!serverTrial) return localTrial || null;
+  if (!serverTrial.enabled) return serverTrial;
+
+  const sQuota = Math.max(0, Number(serverTrial.quota || 0));
+  const sUsed = Math.max(0, Number(serverTrial.used || 0));
+  const sRemaining =
+    typeof serverTrial.remaining === 'number'
+      ? Math.max(0, serverTrial.remaining)
+      : Math.max(0, sQuota - sUsed);
+
+  if (!localTrial || !localTrial.enabled) {
+    return {
+      ...serverTrial,
+      quota: sQuota,
+      used: sUsed,
+      remaining: sRemaining,
+      serverQuota: sQuota,
+      serverUsed: sUsed,
+    };
+  }
+
+  const prevServerQuota = Number(localTrial.serverQuota ?? localTrial.quota ?? 0);
+  const prevServerUsed = Number(localTrial.serverUsed ?? 0);
+  const localQuota = Math.max(0, Number(localTrial.quota || 0));
+  const localUsed = Math.max(0, Number(localTrial.used || 0));
+  const localRemaining =
+    typeof localTrial.remaining === 'number'
+      ? Math.max(0, localTrial.remaining)
+      : Math.max(0, localQuota - localUsed);
+
+  // Kasus 1: Server kuota bertambah (top-up parsial / pembelian paket kuota baru, misal 23 -> 28)
+  if (sQuota > prevServerQuota) {
+    const addedQuota = sQuota - prevServerQuota;
+    const newCycleQuota = localRemaining + addedQuota;
+    return {
+      ...serverTrial,
+      quota: newCycleQuota,
+      used: 0,
+      remaining: newCycleQuota,
+      serverQuota: sQuota,
+      serverUsed: sUsed,
+    };
+  }
+
+  // Kasus 2: Server kuota di-reset / dikoreksi turun (misal 23 -> 5),
+  // ATAU server secara eksplisit mereset pemakaian (sUsed < prevServerUsed, misal 1/5 lalu top-up +1 menjadi 0/5)
+  if (sQuota < prevServerQuota || sUsed < prevServerUsed) {
+    return {
+      ...serverTrial,
+      quota: sQuota,
+      used: sUsed,
+      remaining: sRemaining,
+      serverQuota: sQuota,
+      serverUsed: sUsed,
+    };
+  }
+
+  // Kasus 3: Server kuota sama (tidak ada top-up baru) -> pertahankan pemakaian lokal
+  const serverUsedDelta = Math.max(0, sUsed - prevServerUsed);
+  const nextUsed = Math.min(localQuota, localUsed + serverUsedDelta);
+  const nextRemaining = Math.max(0, localQuota - nextUsed);
+
+  return {
+    ...serverTrial,
+    quota: localQuota,
+    used: nextUsed,
+    remaining: nextRemaining,
+    serverQuota: sQuota,
+    serverUsed: Math.max(prevServerUsed, sUsed),
+  };
 }
 
 /** Normalisasi field `billing` dari VOCML. null bila tidak ada tagihan. */

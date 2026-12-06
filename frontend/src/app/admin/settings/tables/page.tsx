@@ -290,14 +290,20 @@ export default function PanelControlPage() {
     // Klik rapid → cancel request lama → update UI langsung → debounce 80ms → kirim request baru
     // Ini memastikan: klik terakhir SELALU menang, tidak ada blocking, UI selalu sinkron
     const handleToggleLight = useCallback((tableId: number, newState: boolean) => {
-        // 🛡️ Jika hendak MENYALAKAN lampu (newState === true), cek kuota trial
+        // 🛡️ Jika hendak MENYALAKAN lampu (newState === true), cek kuota sewa & lisensi
         if (newState) {
-            const isTrialExhausted =
+            const isQuotaExhausted = Boolean(
                 licenseState?.trial &&
                 licenseState.trial.enabled &&
-                licenseState.trial.remaining <= 0 &&
-                licenseState.status !== 'ACTIVE' &&
-                licenseState.status !== 'GRACE';
+                licenseState.trial.remaining <= 0
+            );
+            const isLicenseExpired = Boolean(
+                licenseState?.status === 'EXPIRED' ||
+                licenseState?.status === 'BLOCKED' ||
+                licenseState?.status === 'NOT_REGISTERED' ||
+                (licenseState?.daysLeft !== undefined && licenseState.daysLeft <= 0 && licenseState?.status !== 'ACTIVE')
+            );
+            const isTrialExhausted = isQuotaExhausted || isLicenseExpired;
 
             if (isTrialExhausted) {
                 // Tampilkan popup voucher & paket perpanjangan

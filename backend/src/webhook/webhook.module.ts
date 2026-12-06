@@ -8,6 +8,8 @@ import { CafeTable } from '../cafe-table/entities/cafe-table.entity';
 import { TransactionModule } from '../transaction/transaction.module';
 import { SettingsModule } from '../settings/settings.module';
 import { SocketModule } from '../socket/socket.module';
+import { BilliardModule } from '../billiard/billiard.module';
+import { CafeModule } from '../cafe/cafe.module';
 
 @Module({
   imports: [
@@ -15,6 +17,8 @@ import { SocketModule } from '../socket/socket.module';
     forwardRef(() => TransactionModule),
     forwardRef(() => SettingsModule),
     forwardRef(() => SocketModule),
+    forwardRef(() => BilliardModule),
+    forwardRef(() => CafeModule),
   ],
   controllers: [WebhookController],
   providers: [WebhookService],

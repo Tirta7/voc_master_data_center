@@ -278,11 +278,24 @@ export class TransactionService {
     // Note: The table relation is checked BEFORE it gets stripped by calculateBilliardTransient
     const filteredTransactions = transactions.filter((tr) => {
       if (tr.status === TransactionStatus.PAID) {
-        return (
-          tr.table &&
-          tr.table.status !== TableStatus.AVAILABLE &&
-          tr.table.status !== null
-        );
+        if (
+          !tr.table ||
+          tr.table.status === TableStatus.AVAILABLE ||
+          tr.table.status === null
+        ) {
+          return false;
+        }
+        // 🛡️ ANTI-GHOST PAID TX: Pastikan transaksi PAID ini milik sesi aktif meja saat ini,
+        // bukan transaksi pelanggan lama yang sudah selesai beberapa jam lalu di meja yang sama (misal kasus GONI).
+        if (tr.table.startTime) {
+          const sessionStartMs = new Date(tr.table.startTime).getTime() - 10 * 60 * 1000;
+          const txCreatedMs = new Date(tr.createdAt || 0).getTime();
+          const txUpdatedMs = new Date(tr.updatedAt || 0).getTime();
+          if (Math.max(txCreatedMs, txUpdatedMs) < sessionStartMs) {
+            return false;
+          }
+        }
+        return true;
       } else {
         // 🛡️ CRITICAL FIX: Ghost Transaction Prevention
         // Do not return UNPAID transactions if the table is already marked AVAILABLE.
@@ -403,6 +416,36 @@ export class TransactionService {
     await this.redisService.set(cacheKey, cleanTx, 60);
 
     return this.calculateTransientTotals(tx);
+  }
+
+  /**
+   * 🧾 Rincian biaya untuk pembayaran self-service (QRIS mandiri pelanggan).
+   * Memakai rumus yang SAMA PERSIS dengan kasir:
+   *   Service Charge = (Subtotal - Diskon) × SC%
+   *   PPN            = (Subtotal - Diskon + SC) × PPN%
+   *   Total          = dibulatkan ke atas sesuai kelipatan pembulatan
+   */
+  async computeSelfServiceCharges(subtotal: number, discount = 0) {
+    const settings = await this.settingsService.getSettings();
+    const toNum = (v: any) => (isNaN(Number(v)) ? 0 : Number(v));
+    const scPercent = toNum(settings?.serviceChargePercentage);
+    const ppnPercent = toNum(settings?.ppnPercentage);
+    const discountedSub = Math.max(0, Math.round(toNum(subtotal) - toNum(discount)));
+    const serviceCharge = Math.round(discountedSub * (scPercent / 100));
+    const vat = Math.round((discountedSub + serviceCharge) * (ppnPercent / 100));
+    const rawTotal = discountedSub + serviceCharge + vat;
+    const kelipatan = Math.max(1, toNum(settings?.roundingKelipatan) || 1);
+    const total = Math.ceil(rawTotal / kelipatan) * kelipatan;
+    return {
+      subtotal: Math.round(toNum(subtotal)),
+      discount: Math.round(toNum(discount)),
+      serviceChargePercentage: scPercent,
+      serviceCharge,
+      ppnPercentage: ppnPercent,
+      vat,
+      rounding: total - rawTotal,
+      total,
+    };
   }
 
   /**
@@ -767,6 +810,7 @@ export class TransactionService {
     // We run this even if table is AVAILABLE to support historical log reconstruction (reprints).
     // Calculate billiard portion if there is ANY billiard activity (Table link or START time)
     if (
+      transaction.type !== TransactionType.CAFE &&
       (transaction.type === TransactionType.BILLIARD ||
         transaction.tableId ||
         transaction.table) &&
@@ -1535,6 +1579,11 @@ export class TransactionService {
       const t = await this.tableRepository.findOne({ where: { id: sourceTableId } });
       if (t) {
         t.status = TableStatus.AVAILABLE;
+        (t as any).customerAtCashier = false;
+        (t as any).customerAtCashierTxId = null;
+        (t as any).customerAtCashierTime = null;
+        t.activationPin = Math.floor(1000 + Math.random() * 9000).toString();
+        t.activeSessionSecret = null;
         t.sessionType = null;
         t.startTime = null;
         t.endTime = null;
@@ -1745,8 +1794,11 @@ export class TransactionService {
         paymentId: savedPayment.id,
         billiardPortion,
       };
+      const currentDetails = Array.isArray(transaction.paymentDetails)
+        ? transaction.paymentDetails
+        : (transaction.paymentDetails ? [transaction.paymentDetails] : []);
       transaction.paymentDetails = [
-        ...(transaction.paymentDetails || []),
+        ...currentDetails,
         paymentDtl,
       ];
       if (activeShift) {
@@ -1760,7 +1812,8 @@ export class TransactionService {
       // lock the transaction end time so updateTotals doesn't jump to the next hour.
       if (
         Number(transaction.paidAmount || 0) + totalPaid >= Number(transaction.grandTotal || 0) - 1 &&
-        !transaction.endTime
+        !transaction.endTime &&
+        transaction.type !== TransactionType.CAFE
       ) {
         transaction.endTime = new Date();
         await queryRunner.manager.update(Transaction, transaction.id, { endTime: transaction.endTime });
@@ -1790,8 +1843,15 @@ export class TransactionService {
         // Broadcast Transaction specifically for UI that listens to tx updates
         this.billiardGateway.broadcastTransactionUpdate(savedTx);
 
-        // Handle Table Closure
-        if (savedTx.tableId) {
+        // Handle Table Closure (Only for Billiard session transactions, NOT for cafe or extend orders!)
+        const isNonClosingSplitTx =
+          savedTx.type === TransactionType.CAFE ||
+          (savedTx.billingDetails &&
+            !Array.isArray(savedTx.billingDetails) &&
+            ((savedTx.billingDetails as any).selfServiceCafe ||
+              (savedTx.billingDetails as any).selfServiceExtend));
+
+        if (savedTx.tableId && !isNonClosingSplitTx) {
           const table = await queryRunner.manager.findOne(Table, {
             where: { id: savedTx.tableId },
           });
@@ -1800,17 +1860,20 @@ export class TransactionService {
             const isPrepaid = table.sessionType === 'prepaid';
             const isExpired = table.endTime && now >= table.endTime;
 
-            // Loosen requirement: If paid in full, we release the table if it was Waiting or if it's an Open session
-            // that the cashier is now finalising via payment.
+            // Only release the table if it was WAITING_PAYMENT or prepaid expired.
+            // If the table is actively playing (IN_USE or WARNING), it must NOT be released!
             const isBilliardDone =
               table.status === TableStatus.WAITING_PAYMENT ||
-              (isPrepaid && isExpired) ||
-              table.status === TableStatus.IN_USE ||
-              table.status === TableStatus.WARNING;
+              (isPrepaid && isExpired);
 
             if (isBilliardDone) {
               Object.assign(table, {
                 status: TableStatus.AVAILABLE,
+                customerAtCashier: false,
+                customerAtCashierTxId: null,
+                customerAtCashierTime: null,
+                activationPin: Math.floor(1000 + Math.random() * 9000).toString(),
+                activeSessionSecret: null,
                 sessionType: null,
                 startTime: null,
                 endTime: null,
@@ -2203,8 +2266,22 @@ export class TransactionService {
     this.logger.log(
       `[updateTotals] Performing DB update for ID: ${transactionId}`,
     );
+    // 🛡️ ACCURATE STATUS TRANSITION:
+    const newGrandTotal = Number(finalVitals.grandTotal || 0);
+    let nextStatus = foundTx.status;
+    if (foundTx.status !== TransactionStatus.CANCELLED && (foundTx.status as any) !== 'VOID') {
+      if (calculatedPaidAmount >= newGrandTotal - 10 && newGrandTotal > 0) {
+        nextStatus = TransactionStatus.PAID;
+      } else if (calculatedPaidAmount > 0) {
+        nextStatus = TransactionStatus.PARTIAL;
+      } else {
+        nextStatus = TransactionStatus.UNPAID;
+      }
+    }
+
     try {
       await queryManager.update(Transaction, transactionId, {
+        status: nextStatus,
         cafeTotal: Number(finalVitals.cafeTotal || 0),
         serviceChargeAmount: Number(finalVitals.serviceChargeAmount || 0),
         vatAmount: Number(finalVitals.vatAmount || 0),
@@ -2216,9 +2293,10 @@ export class TransactionService {
         billiardTotal: Number(finalVitals.billiardTotal || 0),
         packageId: txObj.packageId || txObj.table?.packageId || undefined,
         paidAmount: calculatedPaidAmount,
-        billingDetails: Array.isArray(txForVitals.billingDetails)
-          ? txForVitals.billingDetails
-          : [],
+        billingDetails:
+          txForVitals.billingDetails !== undefined
+            ? txForVitals.billingDetails
+            : [],
         appliedPromos: appliedPromos || null,
         endTime: txObj.endTime || undefined, // PERSIST synchronized end time
         paymentDetails:
@@ -2332,9 +2410,25 @@ export class TransactionService {
       } else {
         // If this is a final summary object from stopSession, it often duplicates the breakdown.
         // We intelligently replace or append. For now, let's ensure we don't duplicate.
-        const current = Array.isArray(transaction.billingDetails)
-          ? transaction.billingDetails
-          : [];
+        let current: any[] = [];
+        if (Array.isArray(transaction.billingDetails)) {
+          current = transaction.billingDetails;
+        } else if (
+          transaction.billingDetails &&
+          typeof transaction.billingDetails === 'object' &&
+          Array.isArray(transaction.billingDetails.segments)
+        ) {
+          current = transaction.billingDetails.segments;
+        } else if (typeof transaction.billingDetails === 'string') {
+          try {
+            const parsed = JSON.parse(transaction.billingDetails);
+            if (Array.isArray(parsed)) current = parsed;
+            else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.segments)) {
+              current = parsed.segments;
+            }
+          } catch (e) {}
+        }
+
         // Allow duplicate Tambahan Waktu entries (e.g. extending twice with the same package)
         const isExtend =
           details.title &&
@@ -2361,7 +2455,7 @@ export class TransactionService {
               oldAmount > 0 ? oldAmount : amount - (details.subtotal || 0);
             current.push({
               title: transaction.fareName || 'Base Session',
-              duration: 0, // Will be refined by transient calculation if possible
+              duration: details.duration || 0, // Will be refined by transient calculation if possible
               subtotal: basePrice,
               isExtension: false,
               ratePerHour: 0,
@@ -2371,7 +2465,7 @@ export class TransactionService {
 
           transaction.billingDetails = [
             ...current,
-            { ...details, logTime: new Date().toISOString() },
+            { ...details, isExtension: isExtend, logTime: new Date().toISOString() },
           ];
         }
       }
@@ -2529,14 +2623,26 @@ export class TransactionService {
       });
       if (txCheck && txCheck.status === TransactionStatus.PAID) {
         this.logger.log(
-          `[processPayment] 🛡️ SKIP: Transaction ${transactionId} already PAID. Releasing table only (no duplicate event).`,
+          `[processPayment] 🛡️ SKIP: Transaction ${transactionId} already PAID.`,
         );
-        // Release table if it's still occupied
-        if (txCheck.tableId && txCheck.table) {
+        const now = new Date();
+        const isPrepaid = txCheck.table?.sessionType === 'prepaid';
+        const isExpired = txCheck.table?.endTime && now >= txCheck.table.endTime;
+        const shouldRelease =
+          txCheck.table &&
+          (txCheck.table.status === TableStatus.WAITING_PAYMENT || (isPrepaid && isExpired));
+
+        // Release table ONLY if it was waiting payment or prepaid expired
+        if (txCheck.tableId && txCheck.table && shouldRelease) {
           const t = txCheck.table;
           if (t.status !== TableStatus.AVAILABLE) {
             Object.assign(t, {
               status: TableStatus.AVAILABLE,
+              customerAtCashier: false,
+              customerAtCashierTxId: null,
+              customerAtCashierTime: null,
+              activationPin: Math.floor(1000 + Math.random() * 9000).toString(),
+              activeSessionSecret: null,
               sessionType: null, startTime: null, endTime: null,
               remainingMinutes: null, packageId: null,
               activePackagePrice: null, isLightOn: false,
@@ -2579,15 +2685,25 @@ export class TransactionService {
       if (!transaction) throw new NotFoundException('Transaction not found');
 
       const amount = Number(paymentDetails.amount);
+      const tenderedAmount = paymentDetails.tenderedAmount !== undefined
+        ? Number(paymentDetails.tenderedAmount)
+        : amount;
       const settings = await this.settingsService.getSettings();
 
       // 🛡️ SNAP END TIME (v17.9)
-      // If payment is being made while the table is still IN_USE or WAITING_PAYMENT, we must fix the endTime NOW.
-      // Use table.endTime if it was already frozen (e.g. by stopSession auto-cutoff) to prevent the bill from growing.
-      if (transaction.table && transaction.table.status !== TableStatus.AVAILABLE && !transaction.endTime) {
+      // Only fix endTime if the table is in WAITING_PAYMENT (session ended) or if table.endTime is already fixed (prepaid).
+      // For open table sessions that are still IN_USE, do not freeze endTime during intermediate F&B payments.
+      if (
+        transaction.table &&
+        transaction.table.status === TableStatus.WAITING_PAYMENT &&
+        !transaction.endTime
+      ) {
         transaction.endTime = transaction.table.endTime || new Date();
         await queryRunner.manager.save(Transaction, transaction);
         this.logger.log(`[processPayment] 🛡️ Snapped endTime for INV: ${transaction.invoiceNumber} to prevent bill growth.`);
+      } else if (transaction.table?.endTime && !transaction.endTime) {
+        transaction.endTime = transaction.table.endTime;
+        await queryRunner.manager.save(Transaction, transaction);
       }
 
       // Refresh Package Data
@@ -2628,7 +2744,7 @@ export class TransactionService {
         serviceAmount: 0,
         roundingAmount: 0,
         discountAmount: 0,
-        tenderedAmount: amount, // NEW
+        tenderedAmount: tenderedAmount, // NEW
         changeAmount: 0,        // NEW
         totalPaid: amount,
         paymentMethod:
@@ -2672,12 +2788,15 @@ export class TransactionService {
       const savedPayment = await queryRunner.manager.save(paymentRecord);
 
       // Update details
+      const currentDetails = Array.isArray(transaction.paymentDetails)
+        ? transaction.paymentDetails
+        : (transaction.paymentDetails ? [transaction.paymentDetails] : []);
       transaction.paymentDetails = [
-        ...(transaction.paymentDetails || []),
+        ...currentDetails,
         {
           method: paymentRecord.paymentMethod,
           amount: amount,
-          tenderedAmount: amount, // NEW: Record actual cash handed
+          tenderedAmount: tenderedAmount, // NEW: Record actual cash or transfer amount handed
           changeAmount: 0,
           payer: paymentRecord.payerName,
           timestamp: new Date(),
@@ -2715,11 +2834,12 @@ export class TransactionService {
         `[processPayment] updateTotals DONE for ID: ${transactionId}. PaidAmount: ${savedTx.paidAmount}, GrandTotal: ${savedTx.grandTotal}`,
       );
 
-      // --- CALCULATE ACTUAL REVENUE & CHANGE (Fix Total Revenue Discrepancy) ---
+      // --- CALCULATE ACTUAL REVENUE & CHANGE (Khusus pembayaran TUNAI / CASH) ---
       let actualRevenue = amount;
       const overpayment = Number(savedTx.paidAmount) - Number(savedTx.grandTotal);
+      const isCash = (paymentRecord.paymentMethod || '').toUpperCase() === 'CASH' || (paymentRecord.paymentMethod || '').toUpperCase() === 'TUNAI';
       
-      if (overpayment > 0 && amount > 0) {
+      if (isCash && overpayment > 0 && amount > 0) {
         // Cap the change to not exceed the current payment amount
         const change = Math.min(amount, overpayment);
         actualRevenue = amount - change;
@@ -2756,8 +2876,26 @@ export class TransactionService {
       savedPayment.taxAmount = Number(savedTx.vatAmount || 0);
       savedPayment.serviceAmount = Number(savedTx.serviceChargeAmount || 0);
       savedPayment.roundingAmount = Number(savedTx.roundingAmount || 0);
-      savedPayment.itemsSubtotal = Number(savedTx.cafeTotal || 0);
-      savedPayment.billiardPortion = Number(savedTx.billiardTotal || 0);
+
+      // Attribute portions logically based on what remains unallocated:
+      const priorBilliardPaid = (transaction.payments || [])
+        .filter((p: any) => p.id !== savedPayment.id)
+        .reduce((sum: number, p: any) => sum + Number(p.billiardPortion || 0), 0);
+      const priorItemsPaid = (transaction.payments || [])
+        .filter((p: any) => p.id !== savedPayment.id)
+        .reduce((sum: number, p: any) => sum + Number(p.itemsSubtotal || 0), 0);
+
+      const remainingBilliard = Math.max(0, Number(savedTx.billiardTotal || 0) - priorBilliardPaid);
+      const remainingItems = Math.max(0, Number(savedTx.cafeTotal || 0) - priorItemsPaid);
+
+      if (paymentDetails.billiardPortion !== undefined) {
+        savedPayment.billiardPortion = Number(paymentDetails.billiardPortion);
+        savedPayment.itemsSubtotal = Math.max(0, actualRevenue - savedPayment.billiardPortion);
+      } else {
+        const billPay = Math.min(actualRevenue, remainingBilliard);
+        savedPayment.billiardPortion = billPay;
+        savedPayment.itemsSubtotal = Math.min(Math.max(0, actualRevenue - billPay), remainingItems);
+      }
       await queryRunner.manager.save(TransactionPayment, savedPayment);
 
       // 🛡️ INCREASE TOLERANCE (v17.9)
@@ -2853,7 +2991,14 @@ export class TransactionService {
           }
         }
 
-        if (savedTx.tableId) {
+        const isNonClosingTx =
+          savedTx.type === TransactionType.CAFE ||
+          (savedTx.billingDetails &&
+            !Array.isArray(savedTx.billingDetails) &&
+            ((savedTx.billingDetails as any).selfServiceCafe ||
+              (savedTx.billingDetails as any).selfServiceExtend));
+
+        if (savedTx.tableId && !isNonClosingTx) {
           const table = await queryRunner.manager.findOne(Table, {
             where: { id: savedTx.tableId },
           });
@@ -2868,31 +3013,11 @@ export class TransactionService {
             ) {
               Object.assign(table, {
                 status: TableStatus.AVAILABLE,
-                sessionType: null,
-                startTime: null,
-                endTime: null,
-                remainingMinutes: null,
-                packageId: null,
-                activePackagePrice: null,
-                isLightOn: false,
-                memberId: null,
-                lastSessionData: null,
-              });
-              const savedTable = await queryRunner.manager.save(Table, table);
-              await this.redisService.del(`bill_preview_${table.id}`).catch(() => {});
-              await this.redisService.del(`bill_preview_${table.id}_light`).catch(() => {});
-              this.billiardGateway.broadcastTableUpdate(savedTable);
-
-              if (savedTable.stationType === StationType.PLAYSTATION && savedTable.ipAddress) {
-                axios.get(`http://${savedTable.ipAddress}:1717/sleep`, { timeout: 3000 })
-                  .catch(e => this.logger.error(`[PS-TV] Failed to send clear-invoice /sleep to ${savedTable.ipAddress}: ${e.message}`));
-                this.logger.log(`[PS-TV] Sent clear-invoice /sleep command to TV at ${savedTable.ipAddress}`);
-              }
-            } else if (savedTx.status === TransactionStatus.PAID) {
-              // 🎯 FAILSAFE (v17.9): If marked PAID but table is still IN_USE/WARNING/OFFLINE,
-              // we must release it now since the customer has paid in full.
-              Object.assign(table, {
-                status: TableStatus.AVAILABLE,
+                customerAtCashier: false,
+                customerAtCashierTxId: null,
+                customerAtCashierTime: null,
+                activationPin: Math.floor(1000 + Math.random() * 9000).toString(),
+                activeSessionSecret: null,
                 sessionType: null,
                 startTime: null,
                 endTime: null,
@@ -3052,6 +3177,11 @@ export class TransactionService {
       if (table) {
         Object.assign(table, {
           status: TableStatus.AVAILABLE,
+          customerAtCashier: false,
+          customerAtCashierTxId: null,
+          customerAtCashierTime: null,
+          activationPin: Math.floor(1000 + Math.random() * 9000).toString(),
+          activeSessionSecret: null,
           sessionType: null,
           startTime: null,
           endTime: null,

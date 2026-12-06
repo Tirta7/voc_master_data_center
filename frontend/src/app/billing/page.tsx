@@ -503,8 +503,16 @@ function BillingContent() {
         if (processingPaymentRef.current || isSubmitting) return;
         processingPaymentRef.current = true;
         setIsSubmitting(true);
-        // ✅ v18.10: Backend now handles table release safely when called with amount=0
-        // on an already-PAID transaction (no duplicate event emitted). No need to call /pay here.
+        try {
+            if (transaction?.id) {
+                await axios.post(`/transactions/${transaction.id}/pay`, {
+                    amount: 0,
+                    method: 'CASH',
+                });
+            }
+        } catch (e) {
+            console.error('Failed to release table on payment done:', e);
+        }
         setIsConfirmModalOpen(false);
         setIsPaymentSuccess(false);
         setLastPaymentInfo(null);
@@ -517,8 +525,6 @@ function BillingContent() {
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.key === 'Enter') {
-                const isQrisWaiting = paymentMethod === 'QRIS' && remainingBalance > 0;
-                if (isQrisWaiting) return; // Menunggu mutasi QRIS customer, jangan lunaskan manual via Enter
                 const canPay = !isSubmitting && paymentMethod && Number(paymentAmount) >= remainingBalance;
                 if (canPay && !isConfirmModalOpen) {
                     if (remainingBalance === 0) {
@@ -625,50 +631,47 @@ function BillingContent() {
     return (
         <>
         <div className="h-[100dvh] bg-[#F0F4F8] flex flex-col font-sans text-slate-900 overflow-hidden print:hidden selection:bg-indigo-100 italic-none">
-            <header className="min-h-[4rem] pt-[env(safe-area-inset-top)] bg-white/90  border-b border-slate-200/60 px-4 sm:px-8 lg:px-12 flex items-center justify-between z-50 flex-shrink-0 sticky top-0 shadow-sm shadow-slate-200/20">
-                <div className="flex items-center gap-2 sm:gap-4 lg:gap-8">
-                    <button 
-                        onClick={() => router.push(tableType === 'cafe' ? '/cafe' : '/')} 
-                        className="group flex items-center justify-center w-10 h-10 -ml-2 bg-transparent rounded-full hover:bg-slate-100 transition-all active:scale-90"
-                    >
-                        <ArrowLeft className="w-5 h-5 sm:w-6 sm:h-6 text-slate-700 group-hover:text-indigo-600 transition-colors" />
-                    </button>
-                    <div className="flex flex-col gap-0.5">
-                        <div className="flex items-center gap-1.5">
-                            <Activity className="w-3 h-3 text-indigo-500 opacity-60" />
-                            <h1 className="text-[9px] sm:text-[10px] font-black text-slate-400 uppercase tracking-widest leading-none mt-0.5">Terminal v2.6</h1>
-                        </div>
-                        <p className="text-sm sm:text-lg font-black text-slate-900 tracking-tight flex items-center gap-1.5 sm:gap-2">
-                            {transaction.table?.tableName || transaction.cafeTable?.tableName || 'Order Cabinet'} 
-                            <span className="w-1.5 h-1.5 rounded-full bg-slate-200"></span>
-                            <span className="text-indigo-600 font-bold opacity-90 text-[10px] sm:text-xs bg-indigo-50 px-2 py-0.5 rounded-md">{terminalId}</span>
-                        </p>
-                    </div>
-                </div>
-
-                <div className="flex items-center gap-3 sm:gap-6">
-                    <div className={`group flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl sm:rounded-2xl border transition-all duration-500 overflow-hidden relative cursor-default ${isDisplaySync ? 'bg-white border-slate-200/50 shadow-sm' : 'bg-rose-50 border-rose-100'}`}>
-                        {isDisplaySync && <div className="absolute inset-0 bg-gradient-to-r from-emerald-500/5 to-transparent"></div>}
-                        <div className="relative flex items-center gap-1.5 sm:gap-2">
-                            <div className={`w-1.5 h-1.5 rounded-full relative ${isDisplaySync ? 'bg-emerald-500' : 'bg-rose-500 animate-pulse'}`}>
-                                {isDisplaySync && <div className="absolute inset-0 bg-emerald-500 rounded-full animate-ping opacity-40"></div>}
-                            </div>
-                            <span className={`text-[9px] sm:text-[10px] font-bold uppercase tracking-widest ${isDisplaySync ? 'text-slate-500' : 'text-rose-600'}`}>
-                                <span className="inline sm:hidden">{isDisplaySync ? 'Sync' : 'Offline'}</span>
-                                <span className="hidden sm:inline">{isDisplaySync ? 'Display Synchronized' : 'Display Offline'}</span>
-                            </span>
-                        </div>
-                    </div>
-                </div>
-            </header>            <main className="flex-1 overflow-y-auto overflow-x-hidden lg:overflow-hidden block lg:grid lg:grid-cols-12 bg-gradient-to-br from-slate-50 via-[#F0F4F8] to-slate-100">
+            <main className="flex-1 overflow-y-auto overflow-x-hidden lg:overflow-hidden block lg:grid lg:grid-cols-12 bg-gradient-to-br from-slate-50 via-[#F0F4F8] to-slate-100">
                 {/* 02. LEFT PANEL: ORDER DETAILS & SUMMARY */}
-                <section className="col-span-12 lg:col-span-7 flex flex-col relative h-auto lg:h-full min-h-0 lg:min-h-0 flex-shrink-0">
-                    <div className="lg:flex-1 lg:overflow-y-auto p-3 pb-24 lg:pb-8 sm:p-8 custom-scrollbar">
-                        <div className="max-w-3xl mx-auto space-y-3 sm:space-y-8">
+                <section className="col-span-12 lg:col-span-7 xl:col-span-8 flex flex-col relative h-auto lg:h-full min-h-0 lg:min-h-0 flex-shrink-0">
+                    {/* COMPACT AESTHETIC TOP BAR (HANYA DI SISI KIRI — PANEL KANAN FULL HEIGHT) */}
+                    <div className="px-3 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2 flex items-center justify-between gap-2 flex-shrink-0">
+                        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+                            <button 
+                                onClick={() => router.push(tableType === 'cafe' ? '/cafe' : '/')} 
+                                className="group flex items-center gap-1.5 px-2.5 py-1.5 bg-white hover:bg-slate-900 text-slate-700 hover:text-white border border-slate-200/80 rounded-xl shadow-sm transition-all active:scale-95 shrink-0"
+                                title="Kembali"
+                            >
+                                <ArrowLeft className="w-3.5 h-3.5 group-hover:-translate-x-0.5 transition-transform" />
+                                <span className="text-[10px] font-black uppercase tracking-wider hidden sm:inline">Kembali</span>
+                            </button>
+                            <div className="flex items-center gap-2 min-w-0">
+                                <h1 className="text-sm sm:text-base font-black text-slate-900 tracking-tight truncate">
+                                    {transaction.table?.tableName || transaction.cafeTable?.tableName || 'Order Cabinet'}
+                                </h1>
+                                <span className="text-indigo-600 font-black text-[9px] sm:text-[10px] bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-lg uppercase tracking-wider shrink-0">
+                                    {terminalId}
+                                </span>
+                                <span className="hidden md:inline-flex items-center gap-1 text-[9px] font-bold text-slate-400 uppercase tracking-widest">
+                                    <Activity className="w-2.5 h-2.5 text-indigo-400" />
+                                    v2.6
+                                </span>
+                            </div>
+                        </div>
+
+                        <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[9px] font-black uppercase tracking-wider shrink-0 transition-all ${isDisplaySync ? 'bg-white/90 border-emerald-200/80 text-emerald-700 shadow-sm' : 'bg-rose-50 border-rose-200 text-rose-600'}`}>
+                            <span className={`w-1.5 h-1.5 rounded-full ${isDisplaySync ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500 animate-ping'}`}></span>
+                            <span className="inline sm:hidden">{isDisplaySync ? 'Sync' : 'Offline'}</span>
+                            <span className="hidden sm:inline">{isDisplaySync ? 'Display Sync' : 'Display Offline'}</span>
+                        </div>
+                    </div>
+
+                    <div className="lg:flex-1 lg:overflow-y-auto px-3 pb-24 lg:pb-6 pt-1 sm:px-6 custom-scrollbar">
+                        <div className="max-w-3xl mx-auto space-y-3 sm:space-y-5">
                             
                             {/* 02a. SESSION CARD: DEEP GLASS */}
                             {Number(transaction.billiardTotal) > 0 && (
-                                <div className="group relative overflow-hidden bg-slate-900 rounded-xl sm:rounded-[2.5rem] p-3 sm:p-8 text-white shadow-2xl shadow-indigo-900/20 flex justify-between items-center gap-3 sm:gap-6 transition-all hover:scale-[1.005]">
+                                <div className="group relative overflow-hidden bg-slate-900 rounded-xl sm:rounded-3xl p-3 sm:p-5 text-white shadow-xl shadow-indigo-900/15 flex justify-between items-center gap-3 sm:gap-5 transition-all hover:scale-[1.003]">
                                     <div className="absolute inset-0 bg-gradient-to-br from-indigo-500/20 via-transparent to-white/5 opacity-50"></div>
                                     <div className="absolute -right-20 -top-20 w-64 h-64 bg-indigo-500/10 blur-[80px] rounded-full"></div>
                                     
@@ -863,7 +866,7 @@ function BillingContent() {
 
                 {/* 03. RIGHT PANEL: GLASS COMMAND HUB (Mobile Popup) */}
                 <section className={`
-                    col-span-12 lg:col-span-5 flex-col lg:h-full lg:min-h-0 border-t lg:border-t-0 lg:border-l border-white/20 overflow-hidden
+                    col-span-12 lg:col-span-5 xl:col-span-4 flex-col lg:h-full lg:min-h-0 border-t lg:border-t-0 lg:border-l border-white/20 overflow-hidden
                     ${isMobileCheckoutOpen ? 'fixed inset-0 z-[100] bg-slate-900 animate-in slide-in-from-bottom-4 duration-300 flex' : 'hidden lg:flex relative h-auto'}
                 `}>
                     {/* Mobile Popup Header */}
@@ -910,195 +913,266 @@ function BillingContent() {
                     <div className="absolute inset-0 bg-gradient-to-br from-indigo-900/40 via-transparent to-slate-900 pointer-events-none"></div>
                     <div className="absolute top-0 right-0 w-[500px] h-[500px] bg-indigo-500/10 blur-[120px] rounded-full pointer-events-none -mr-40 -mt-40"></div>
                     
-                    <div className="relative lg:flex-1 lg:overflow-y-auto p-3 sm:p-5 flex flex-col gap-3 sm:gap-4 custom-scrollbar scrollbar-dark">
+                    <div className="relative flex-1 min-h-0 flex flex-col justify-between">
+                      <div className="flex-1 overflow-y-auto p-2.5 sm:p-3 flex flex-col gap-2 custom-scrollbar scrollbar-dark">
                         
-                        {/* INPUT NOMINAL */}
-                        <div className="bg-white/5  rounded-xl sm:rounded-[2rem] border border-white/10 shadow-2xl overflow-hidden flex flex-col group/terminal transition-all hover:bg-white/[0.07] flex-shrink-0">
-                            <div className="p-3 sm:p-6 border-b border-white/5">
-                                <div className="flex justify-between items-center mb-2 sm:mb-4">
-                                    <div className="flex items-center gap-2 sm:gap-3">
-                                        <div className="w-7 h-7 sm:w-10 sm:h-10 rounded-lg sm:rounded-2xl bg-indigo-500/20  flex items-center justify-center border border-indigo-400/20 flex-shrink-0">
-                                            <Monitor className="w-3.5 h-3.5 sm:w-5 sm:h-5 text-indigo-400" />
+                        {/* INPUT NOMINAL & CHANGE (ULTRA-COMPACT) */}
+                        <div className="bg-white/5 rounded-xl border border-white/10 shadow-xl overflow-hidden flex flex-col group/terminal transition-all hover:bg-white/[0.07] flex-shrink-0">
+                            <div className="px-2.5 py-2 border-b border-white/5 space-y-1">
+                                <div className="flex justify-between items-center">
+                                    <div className="flex items-center gap-1.5">
+                                        <div className="w-6 h-6 rounded-md bg-indigo-500/20 flex items-center justify-center border border-indigo-400/20 flex-shrink-0">
+                                            <Monitor className="w-3 h-3 text-indigo-400" />
                                         </div>
-                                        <div>
-                                            <p className="text-[8px] sm:text-[10px] font-black text-indigo-400 uppercase tracking-[0.2em] sm:tracking-[0.3em] leading-none mb-0.5 sm:mb-1">Processor</p>
-                                            <p className="text-[8px] sm:text-[10px] font-black text-white/40 uppercase tracking-widest leading-none">Active Payment</p>
+                                        <div className="flex items-center gap-1.5">
+                                            <span className="text-[8px] font-black text-indigo-400 uppercase tracking-[0.15em]">Processor</span>
+                                            <span className="text-[8px] text-white/20">•</span>
+                                            <span className="text-[8px] font-bold text-white/40 uppercase tracking-wider">Active Payment</span>
                                         </div>
                                     </div>
-                                    <div className="h-5 sm:h-6 px-1.5 sm:px-3 bg-emerald-500/10 border border-emerald-500/20 rounded-full flex items-center justify-center gap-1 sm:gap-2">
+                                    <div className="h-4 px-1.5 bg-emerald-500/10 border border-emerald-500/20 rounded-full flex items-center gap-1">
                                         <div className="w-1 h-1 rounded-full bg-emerald-400 animate-ping"></div>
-                                        <span className="text-[6px] sm:text-[8px] font-black text-emerald-400 uppercase tracking-widest">Live Sync</span>
+                                        <span className="text-[7px] font-black text-emerald-400 uppercase tracking-widest">Live</span>
                                     </div>
                                 </div>
 
-                                <div className="space-y-1.5 sm:space-y-4">
-                                    <p className="text-[9px] sm:text-[11px] font-black text-white/20 uppercase tracking-[0.3em] sm:tracking-[0.5em]">Tendered Amount</p>
-                                    <div className="flex items-center justify-end group-focus-within:translate-x-[-10px] transition-transform duration-500">
-                                        <input 
-                                            type="text"
-                                            autoFocus
-                                            value={paymentAmount ? Number(paymentAmount).toLocaleString('id-ID') : ''}
-                                            onChange={(e) => {
-                                                const val = e.target.value.replace(/[^0-9]/g, '');
-                                                setPaymentAmount(val);
-                                                if (paymentMethod === 'QRIS' && Number(val) > 0) {
-                                                    fetchDynamicQris(Number(val));
-                                                }
-                                            }}
-                                            placeholder="0"
-                                            className="bg-transparent text-right text-3xl sm:text-6xl font-black text-white tracking-tighter tabular-nums outline-none w-full placeholder:text-white/5 leading-none selection:bg-indigo-500/40"
-                                        />
-                                    </div>
+                                <div className="flex items-baseline justify-between gap-2 pt-0.5">
+                                    <span className="text-[9px] font-black text-white/30 uppercase tracking-[0.2em] shrink-0">Tendered Rp</span>
+                                    <input 
+                                        type="text"
+                                        autoFocus
+                                        value={paymentAmount ? Number(paymentAmount).toLocaleString('id-ID') : ''}
+                                        onChange={(e) => {
+                                            const val = e.target.value.replace(/[^0-9]/g, '');
+                                            setPaymentAmount(val);
+                                            if (paymentMethod === 'QRIS' && Number(val) > 0) {
+                                                fetchDynamicQris(Number(val));
+                                            }
+                                        }}
+                                        placeholder="0"
+                                        className="bg-transparent text-right text-2xl sm:text-3xl font-black text-white tracking-tighter tabular-nums outline-none w-full placeholder:text-white/10 leading-none selection:bg-indigo-500/40"
+                                    />
                                 </div>
                             </div>
 
-                            <div className="p-3 sm:p-6 space-y-2.5 sm:space-y-4">
-                                <div className={`py-2.5 sm:py-4 px-3 sm:px-6 rounded-lg sm:rounded-2xl flex justify-between items-center transition-all duration-500 ${Number(paymentAmount) >= remainingBalance ? 'bg-emerald-500/10 border border-emerald-500/20' : 'bg-white/5 border border-white/5'}`}>
-                                    <div>
-                                        <span className="text-[8px] sm:text-[10px] font-black uppercase tracking-[0.2em] sm:tracking-[0.3em] block text-white/40 mb-1">{Number(paymentAmount) >= remainingBalance ? 'Customer Change' : 'Still Due'}</span>
-                                        <div className="flex items-baseline gap-1 sm:gap-2">
-                                            <span className="text-[9px] sm:text-xs font-bold text-white/20 uppercase">Rp</span>
-                                            <span className={`text-xl sm:text-3xl font-black tabular-nums tracking-tighter leading-none ${Number(paymentAmount) >= remainingBalance ? 'text-emerald-400' : 'text-white'}`}>
+                            <div className="p-2 space-y-1.5">
+                                <div className={`py-1.5 px-2.5 rounded-lg flex justify-between items-center transition-all duration-300 ${Number(paymentAmount) >= remainingBalance ? 'bg-emerald-500/10 border border-emerald-500/20' : 'bg-white/5 border border-white/5'}`}>
+                                    <div className="flex items-center gap-2 min-w-0">
+                                        <span className="text-[8px] font-black uppercase tracking-[0.15em] text-white/40 shrink-0">{Number(paymentAmount) >= remainingBalance ? 'Change' : 'Still Due'}</span>
+                                        <div className="flex items-baseline gap-1">
+                                            <span className="text-[9px] font-bold text-white/30 uppercase">Rp</span>
+                                            <span className={`text-base sm:text-xl font-black tabular-nums tracking-tight leading-none ${Number(paymentAmount) >= remainingBalance ? 'text-emerald-400' : 'text-white'}`}>
                                                 {Math.abs(Number(paymentAmount) - remainingBalance).toLocaleString()}
                                             </span>
                                         </div>
                                     </div>
-                                    <div className={`w-9 h-9 sm:w-14 sm:h-14 rounded-lg sm:rounded-2xl flex items-center justify-center transition-all duration-700 ${Number(paymentAmount) >= remainingBalance ? 'bg-emerald-500 shadow-lg shadow-emerald-500/20 rotate-0' : 'bg-white/5 -rotate-12'} flex-shrink-0`}>
-                                        {Number(paymentAmount) >= remainingBalance ? <CheckCircle2 className="w-4.5 h-4.5 sm:w-7 sm:h-7 text-white" /> : <Calculator className="w-4.5 h-4.5 sm:w-7 sm:h-7 text-white/20" />}
+                                    <div className={`w-7 h-7 rounded-lg flex items-center justify-center transition-all duration-500 ${Number(paymentAmount) >= remainingBalance ? 'bg-emerald-500 shadow-md shadow-emerald-500/20' : 'bg-white/5'} flex-shrink-0`}>
+                                        {Number(paymentAmount) >= remainingBalance ? <CheckCircle2 className="w-3.5 h-3.5 text-white" /> : <Calculator className="w-3.5 h-3.5 text-white/25" />}
                                     </div>
                                 </div>
 
-                                <div className="grid grid-cols-2 gap-2.5 sm:gap-4">
+                                <div className="grid grid-cols-2 gap-1.5">
                                     <button onClick={() => {
                                         const amtStr = remainingBalance.toString();
                                         setPaymentAmount(amtStr);
                                         if (paymentMethod === 'QRIS' && Number(amtStr) > 0) {
                                             fetchDynamicQris(Number(amtStr));
                                         }
-                                    }} className="h-9 sm:h-12 bg-white/5 border border-white/10 text-white text-[8px] sm:text-[10px] font-extrabold rounded-lg sm:rounded-2xl uppercase tracking-[0.1em] sm:tracking-[0.2em] hover:bg-white/10 hover:border-white/20 transition-all active:scale-95 flex items-center justify-center gap-1 sm:gap-2">
-                                        <MousePointer2 className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-indigo-400" /> Exact Change
+                                    }} className="h-7 sm:h-8 bg-white/5 border border-white/10 text-white text-[8px] sm:text-[9px] font-extrabold rounded-lg uppercase tracking-[0.12em] hover:bg-white/10 hover:border-white/20 transition-all active:scale-95 flex items-center justify-center gap-1">
+                                        <MousePointer2 className="w-2.5 h-2.5 text-indigo-400" /> Exact Change
                                     </button>
-                                    <button onClick={() => setPaymentAmount((Math.ceil(remainingBalance/10000)*10000).toString())} className="h-9 sm:h-12 bg-white/5 border border-white/10 text-white text-[8px] sm:text-[10px] font-extrabold rounded-lg sm:rounded-2xl uppercase tracking-[0.1em] sm:tracking-[0.2em] hover:bg-white/10 hover:border-white/20 transition-all active:scale-95 flex items-center justify-center gap-1 sm:gap-2">
-                                        <Zap className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-indigo-400" /> Round Up
+                                    <button onClick={() => setPaymentAmount((Math.ceil(remainingBalance/10000)*10000).toString())} className="h-7 sm:h-8 bg-white/5 border border-white/10 text-white text-[8px] sm:text-[9px] font-extrabold rounded-lg uppercase tracking-[0.12em] hover:bg-white/10 hover:border-white/20 transition-all active:scale-95 flex items-center justify-center gap-1">
+                                        <Zap className="w-2.5 h-2.5 text-indigo-400" /> Round Up
                                     </button>
                                 </div>
                             </div>
                         </div>
 
-                        {/* QUICK ACTIONS */}
-                        <div className="space-y-2 sm:space-y-4 pb-3 sm:pb-6 flex-shrink-0">
-                            <div className="grid grid-cols-4 gap-2 sm:gap-3">
-                                <button onClick={() => setIsSplitBillOpen(true)} className="py-2 sm:py-3 bg-indigo-500 text-white rounded-lg sm:rounded-2xl flex flex-col items-center justify-center gap-1 sm:gap-1.5 hover:bg-indigo-400 active:scale-95 transition-all shadow-lg shadow-indigo-500/20 border-b-4 border-indigo-700 group">
-                                    <Zap className="w-3.5 h-3.5 sm:w-4 sm:h-4 group-hover:scale-110 transition-transform" />
-                                    <span className="text-[8px] sm:text-[9px] font-black uppercase tracking-widest">Split</span>
-                                </button>
-                                <button onClick={handleMergePrompt} className="py-2 sm:py-3 bg-white/5 border border-white/10 text-white rounded-lg sm:rounded-2xl flex flex-col items-center justify-center gap-1 sm:gap-1.5 hover:bg-white/10 active:scale-95 transition-all group">
-                                    <ChevronRight className="w-3.5 h-3.5 sm:w-4 sm:h-4 rotate-90 text-indigo-400 group-hover:translate-y-1 transition-transform" />
-                                    <span className="text-[8px] sm:text-[9px] font-black uppercase tracking-widest">Merge</span>
-                                </button>
-                                <button onClick={handleHoldBill} className="py-2 sm:py-3 bg-white/5 border border-white/10 text-white rounded-lg sm:rounded-2xl flex flex-col items-center justify-center gap-1 sm:gap-1.5 hover:bg-white/10 active:scale-95 transition-all group">
-                                    <Coins className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-indigo-400 group-hover:-translate-y-1 transition-transform" />
-                                    <span className="text-[8px] sm:text-[9px] font-black uppercase tracking-widest">Hold</span>
-                                </button>
-                                <button onClick={handlePrint} className="py-2 sm:py-3 bg-white/5 border border-white/10 text-white rounded-lg sm:rounded-2xl flex flex-col items-center justify-center gap-1 sm:gap-1.5 hover:bg-white/10 active:scale-95 transition-all group">
-                                    <Printer className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-indigo-400 group-hover:scale-110 transition-transform" />
-                                    <span className="text-[8px] sm:text-[9px] font-black uppercase tracking-widest">Print</span>
-                                </button>
-                            </div>
+                        {/* QUICK ACTIONS (1 BARIS RINGKAS) */}
+                        <div className="grid grid-cols-4 gap-1.5 flex-shrink-0">
+                            <button onClick={() => setIsSplitBillOpen(true)} className="h-8 bg-indigo-500 text-white rounded-lg flex items-center justify-center gap-1 hover:bg-indigo-400 active:scale-95 transition-all shadow-md shadow-indigo-500/20 border-b-2 border-indigo-700 group">
+                                <Zap className="w-3 h-3 group-hover:scale-110 transition-transform" />
+                                <span className="text-[8px] font-black uppercase tracking-wider">Split</span>
+                            </button>
+                            <button onClick={handleMergePrompt} className="h-8 bg-white/5 border border-white/10 text-white rounded-lg flex items-center justify-center gap-1 hover:bg-white/10 active:scale-95 transition-all group">
+                                <ChevronRight className="w-3 h-3 rotate-90 text-indigo-400" />
+                                <span className="text-[8px] font-black uppercase tracking-wider">Merge</span>
+                            </button>
+                            <button onClick={handleHoldBill} className="h-8 bg-white/5 border border-white/10 text-white rounded-lg flex items-center justify-center gap-1 hover:bg-white/10 active:scale-95 transition-all group">
+                                <Coins className="w-3 h-3 text-indigo-400" />
+                                <span className="text-[8px] font-black uppercase tracking-wider">Hold</span>
+                            </button>
+                            <button onClick={handlePrint} className="h-8 bg-white/5 border border-white/10 text-white rounded-lg flex items-center justify-center gap-1 hover:bg-white/10 active:scale-95 transition-all group">
+                                <Printer className="w-3 h-3 text-indigo-400" />
+                                <span className="text-[8px] font-black uppercase tracking-wider">Print</span>
+                            </button>
+                        </div>
 
-                            {/* VOUCHER INPUT */}
-                            <div className="bg-white/5 p-2.5 sm:p-4 rounded-xl sm:rounded-[1.5rem] border border-white/10 flex flex-col gap-2 sm:gap-3">
-                                <h3 className="text-[8px] sm:text-[10px] font-black text-white/40 uppercase tracking-[0.2em] sm:tracking-[0.3em] flex items-center gap-1"><ReceiptIcon className="w-3 h-3" /> Kode Voucher</h3>
-                                <div className="flex gap-2">
-                                    {transaction?.voucherCode ? (
-                                        <>
-                                            <div className="flex-1 bg-indigo-500/10 border border-indigo-500/20 rounded-lg px-2.5 py-1.5 flex items-center justify-between">
-                                                <span className="text-xs font-black text-indigo-400 uppercase tracking-widest">{transaction.voucherCode}</span>
-                                                <span className="text-[8px] font-bold text-indigo-300">Aktif</span>
-                                            </div>
-                                            <button onClick={handleRemoveVoucher} className="px-2.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 border border-rose-500/20 rounded-lg font-bold text-[8px] tracking-widest uppercase transition-all active:scale-95 flex items-center gap-1">
-                                                <X className="w-3 h-3" /> Batal
-                                            </button>
-                                        </>
-                                    ) : (
-                                        <>
-                                            <input type="text" placeholder="Ketik kode..." value={voucherCodeInput} onChange={(e) => setVoucherCodeInput(e.target.value.toUpperCase())} className="flex-1 bg-black/20 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-black text-yellow-400 uppercase tracking-widest placeholder:text-white/20 outline-none focus:border-indigo-500" />
-                                            <button onClick={handleApplyVoucher} disabled={isApplyingVoucher || !voucherCodeInput.trim()} className={`px-2.5 rounded-lg font-bold text-[8px] tracking-widest uppercase transition-all ${isApplyingVoucher || !voucherCodeInput.trim() ? 'bg-white/5 text-white/20 cursor-not-allowed' : 'bg-indigo-600 text-white hover:bg-indigo-500 active:scale-95'}`}>
-                                                {isApplyingVoucher ? '...' : 'Terapkan'}
-                                            </button>
-                                        </>
-                                    )}
-                                </div>
-                                {transaction?.cashbackEarned > 0 && (
-                                    <div className="text-[8px] font-bold text-emerald-400 bg-emerald-400/10 p-1.5 rounded-lg text-center flex items-center justify-center gap-1">
-                                        <Sparkles className="w-3 h-3" /> Cashback Rp {Number(transaction.cashbackEarned).toLocaleString()} setelah lunas!
-                                    </div>
+                        {/* VOUCHER INPUT */}
+                        <div className="bg-white/5 px-2.5 py-2 rounded-xl border border-white/10 flex flex-col gap-1 flex-shrink-0">
+                            <div className="flex gap-1.5 items-center">
+                                <span className="text-[8px] font-black text-white/40 uppercase tracking-wider flex items-center gap-1 shrink-0"><ReceiptIcon className="w-3 h-3" /> Voucher</span>
+                                {transaction?.voucherCode ? (
+                                    <>
+                                        <div className="flex-1 bg-indigo-500/10 border border-indigo-500/20 rounded-md px-2 py-1 flex items-center justify-between">
+                                            <span className="text-[11px] font-black text-indigo-400 uppercase tracking-widest">{transaction.voucherCode}</span>
+                                            <span className="text-[8px] font-bold text-indigo-300">Aktif</span>
+                                        </div>
+                                        <button onClick={handleRemoveVoucher} className="px-2 py-1 bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 border border-rose-500/20 rounded-md font-bold text-[8px] tracking-wider uppercase transition-all active:scale-95 flex items-center gap-0.5">
+                                            <X className="w-3 h-3" /> Batal
+                                        </button>
+                                    </>
+                                ) : (
+                                    <>
+                                        <input type="text" placeholder="Ketik kode..." value={voucherCodeInput} onChange={(e) => setVoucherCodeInput(e.target.value.toUpperCase())} className="flex-1 min-w-0 bg-black/20 border border-white/10 rounded-md px-2 py-1 text-[11px] font-black text-yellow-400 uppercase tracking-widest placeholder:text-white/20 outline-none focus:border-indigo-500" />
+                                        <button onClick={handleApplyVoucher} disabled={isApplyingVoucher || !voucherCodeInput.trim()} className={`px-2.5 py-1 rounded-md font-bold text-[8px] tracking-wider uppercase transition-all shrink-0 ${isApplyingVoucher || !voucherCodeInput.trim() ? 'bg-white/5 text-white/20 cursor-not-allowed' : 'bg-indigo-600 text-white hover:bg-indigo-500 active:scale-95'}`}>
+                                            {isApplyingVoucher ? '...' : 'Terapkan'}
+                                        </button>
+                                    </>
                                 )}
                             </div>
+                            {transaction?.cashbackEarned > 0 && (
+                                <div className="text-[8px] font-bold text-emerald-400 bg-emerald-400/10 p-1 rounded-md text-center flex items-center justify-center gap-1">
+                                    <Sparkles className="w-3 h-3" /> Cashback Rp {Number(transaction.cashbackEarned).toLocaleString()} setelah lunas!
+                                </div>
+                            )}
+                        </div>
 
-                            {/* PAYMENT METHODS */}
-                            <div className="bg-white/5 p-3 sm:p-5 rounded-xl sm:rounded-[2rem] border border-white/10 space-y-2.5 sm:space-y-4">
-                                <div className="flex items-center gap-3 justify-center">
-                                    <div className="w-4 h-px bg-gradient-to-r from-transparent to-white/10"></div>
-                                    <h3 className="text-[8px] sm:text-[10px] font-black text-white/40 uppercase tracking-[0.4em] sm:tracking-[0.5em]">Payment Cluster</h3>
-                                    <div className="w-4 h-px bg-gradient-to-l from-transparent to-white/10"></div>
+                        {/* PAYMENT METHODS (FLEKSIBEL & SELALU PADAT SESUAI JUMLAH METODE) */}
+                        {(() => {
+                            const paymentMethods = Array.from(
+                                new Set([
+                                    ...(settings?.availablePaymentMethods || ['CASH', 'QRIS', 'BCA', 'BNI', 'BRI', 'DANA', 'OVO', 'GOPAY']),
+                                    'MEMBERSHIP',
+                                ])
+                            );
+                            const gridColsClass =
+                                paymentMethods.length === 1
+                                    ? 'grid-cols-1'
+                                    : paymentMethods.length <= 4
+                                        ? 'grid-cols-2'
+                                        : 'grid-cols-3';
+                            const btnHeightClass =
+                                paymentMethods.length <= 4 ? 'h-11' : 'h-9 sm:h-10';
+
+                            return (
+                                <div className="bg-white/5 p-2.5 rounded-xl border border-white/10 flex flex-col gap-2 flex-shrink-0">
+                                    <div className="flex items-center gap-2 justify-center">
+                                        <div className="w-4 h-px bg-gradient-to-r from-transparent to-white/15"></div>
+                                        <h3 className="text-[8px] font-black text-white/40 uppercase tracking-[0.3em]">Payment Cluster</h3>
+                                        <div className="w-4 h-px bg-gradient-to-l from-transparent to-white/15"></div>
+                                    </div>
+                                    <div className={`grid ${gridColsClass} gap-1.5`}>
+                                        {paymentMethods.map((m: string) => {
+                                            const isSelected = paymentMethod === m.toUpperCase();
+                                            const isQrisLoading = isSelected && m.toUpperCase() === 'QRIS' && qrisLoading;
+                                            return (
+                                                <button 
+                                                    key={m} 
+                                                    onClick={() => handleSelectPaymentMethod(m)} 
+                                                    className={`group relative ${btnHeightClass} rounded-lg flex items-center justify-center transition-all border ${isSelected ? 'bg-indigo-600 border-indigo-400 text-white shadow-lg shadow-indigo-500/40 scale-[1.02] z-10' : 'bg-white/5 border-white/5 text-white/50 hover:border-white/20 hover:text-white hover:bg-white/10'}`}
+                                                >
+                                                    {isSelected && <div className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-white rounded-full flex items-center justify-center shadow-lg"><div className="w-1 h-1 bg-indigo-600 rounded-full animate-pulse"></div></div>}
+                                                    {isQrisLoading ? (
+                                                        <div className="flex items-center gap-1 text-[8px] font-black uppercase tracking-wider text-indigo-200">
+                                                            <Loader2 className="w-3 h-3 animate-spin" />
+                                                            <span>QR...</span>
+                                                        </div>
+                                                    ) : (
+                                                        <span className="text-[8px] sm:text-[9px] font-black uppercase tracking-wider truncate px-1">{m}</span>
+                                                    )}
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
                                 </div>
-                                <div className="grid grid-cols-3 gap-2 sm:gap-3">
-                                    {Array.from(new Set([...(settings?.availablePaymentMethods || ['CASH', 'QRIS', 'BCA', 'BNI', 'BRI', 'DANA', 'OVO', 'GOPAY']), 'MEMBERSHIP'])).map((m: string) => {
-                                        const isSelected = paymentMethod === m.toUpperCase();
-                                        const isQrisLoading = isSelected && m.toUpperCase() === 'QRIS' && qrisLoading;
-                                        return (
-                                            <button 
-                                                key={m} 
-                                                onClick={() => handleSelectPaymentMethod(m)} 
-                                                className={`group relative h-10 sm:h-12 rounded-lg sm:rounded-xl flex items-center justify-center transition-all border ${isSelected ? 'bg-indigo-600 border-indigo-400 text-white shadow-xl shadow-indigo-500/40 scale-[1.02] z-10' : 'bg-white/5 border-white/5 text-white/40 hover:border-white/20 hover:text-white hover:bg-white/10'}`}
-                                            >
-                                                {isSelected && <div className="absolute -top-1 -right-1 w-3 h-3 bg-white rounded-full flex items-center justify-center shadow-lg"><div className="w-1 h-1 bg-indigo-600 rounded-full animate-pulse"></div></div>}
-                                                {isQrisLoading ? (
-                                                    <div className="flex items-center gap-1.5 text-[8px] sm:text-[10px] font-black uppercase tracking-widest text-indigo-200">
-                                                        <Loader2 className="w-3 h-3 animate-spin" />
-                                                        <span>LOAD QR...</span>
-                                                    </div>
-                                                ) : (
-                                                    <span className="text-[8px] sm:text-[10px] font-black uppercase tracking-widest">{m}</span>
-                                                )}
-                                            </button>
-                                        );
-                                    })}
-                                </div>
+                            );
+                        })()}
+                        {/* QUICK CASH & NUMPAD (MENGISI CELAH SECARA FUNGSIONAL & RESPONSIF) */}
+                        <div className="bg-white/5 p-2 rounded-xl border border-white/10 flex flex-col gap-1.5 flex-1 min-h-[140px]">
+                            <div className="grid grid-cols-4 gap-1.5 flex-shrink-0">
+                                {[20000, 50000, 100000, 200000].map((nominal) => (
+                                    <button
+                                        key={nominal}
+                                        type="button"
+                                        onClick={() => {
+                                            const amtStr = String(nominal);
+                                            setPaymentAmount(amtStr);
+                                            if (paymentMethod === 'QRIS') fetchDynamicQris(nominal);
+                                        }}
+                                        className="h-7 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/30 border border-indigo-400/20 text-indigo-200 text-[9px] font-black tracking-wider transition-all active:scale-95"
+                                    >
+                                        {nominal / 1000}K
+                                    </button>
+                                ))}
                             </div>
+                            <div className="grid grid-cols-3 gap-1.5 flex-1">
+                                {['1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', '⌫'].map((key) => (
+                                    <button
+                                        key={key}
+                                        type="button"
+                                        onClick={() => {
+                                            let next = paymentAmount || '';
+                                            if (key === 'C') {
+                                                next = '';
+                                            } else if (key === '⌫') {
+                                                next = next.slice(0, -1);
+                                            } else {
+                                                next = (next === '0' ? '' : next) + key;
+                                            }
+                                            setPaymentAmount(next);
+                                            if (paymentMethod === 'QRIS' && Number(next) > 0) {
+                                                fetchDynamicQris(Number(next));
+                                            }
+                                        }}
+                                        className={`min-h-[30px] rounded-lg font-black text-xs sm:text-sm transition-all active:scale-95 flex items-center justify-center border ${
+                                            key === 'C'
+                                                ? 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/20 text-rose-300'
+                                                : key === '⌫'
+                                                    ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/20 text-amber-300'
+                                                    : 'bg-white/[0.06] hover:bg-white/15 border-white/10 text-white'
+                                        }`}
+                                    >
+                                        {key}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+                      </div>
 
+                      {/* PINNED BOTTOM ACTION AREA — SELALU TERLIHAT TANPA SCROLL */}
+                      <div className="flex-shrink-0 px-2.5 sm:px-3 pb-2.5 pt-2 border-t border-white/10 bg-slate-950/70 backdrop-blur-md space-y-1.5">
                             {/* RATING STATUS INDICATOR */}
-                            <div className={`p-3 rounded-xl sm:rounded-[1.5rem] border flex flex-col items-center justify-center gap-2 ${customerRatingStatus === 'SUBMITTED' ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400' : 'bg-amber-500/10 border-amber-500/20 text-amber-400 animate-pulse'}`}>
+                            <div className={`py-1.5 px-2.5 rounded-lg border flex flex-col items-center justify-center gap-1 ${customerRatingStatus === 'SUBMITTED' ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400' : 'bg-amber-500/10 border-amber-500/20 text-amber-400 animate-pulse'}`}>
                                 {customerRatingStatus === 'SUBMITTED' ? (
                                     <>
-                                        <div className="flex items-center gap-2">
-                                            <CheckCircle2 className="w-4 h-4" /> 
-                                            <span className="text-[10px] sm:text-xs font-black uppercase tracking-widest">Customer Sudah Menilai</span>
+                                        <div className="flex items-center gap-1.5">
+                                            <CheckCircle2 className="w-3.5 h-3.5" /> 
+                                            <span className="text-[9px] font-black uppercase tracking-widest">Customer Sudah Menilai</span>
                                         </div>
                                         {customerRatings && (
-                                            <div className="flex flex-col gap-2 mt-1">
-                                                <div className="flex items-center justify-center gap-6 text-slate-300">
-                                                    <div className="flex flex-col items-center gap-1">
+                                            <div className="flex flex-col gap-1">
+                                                <div className="flex items-center justify-center gap-4 text-slate-300">
+                                                    <div className="flex items-center gap-1">
                                                         <span className="text-[8px] font-bold uppercase tracking-wider">Waiter</span>
                                                         <div className="flex gap-0.5">
                                                             {[1, 2, 3, 4, 5].map((star) => (
-                                                                <svg key={star} className={`w-3.5 h-3.5 ${star <= customerRatings.waiter ? 'text-yellow-400 fill-yellow-400' : 'text-slate-600/50 fill-slate-600/20'}`} xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
+                                                                <svg key={star} className={`w-3 h-3 ${star <= customerRatings.waiter ? 'text-yellow-400 fill-yellow-400' : 'text-slate-600/50 fill-slate-600/20'}`} xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
                                                             ))}
                                                         </div>
                                                     </div>
-                                                    <div className="w-px h-6 bg-emerald-500/20"></div>
-                                                    <div className="flex flex-col items-center gap-1">
+                                                    <div className="w-px h-3.5 bg-emerald-500/20"></div>
+                                                    <div className="flex items-center gap-1">
                                                         <span className="text-[8px] font-bold uppercase tracking-wider">Kasir</span>
                                                         <div className="flex gap-0.5">
                                                             {[1, 2, 3, 4, 5].map((star) => (
-                                                                <svg key={star} className={`w-3.5 h-3.5 ${star <= customerRatings.kasir ? 'text-yellow-400 fill-yellow-400' : 'text-slate-600/50 fill-slate-600/20'}`} xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
+                                                                <svg key={star} className={`w-3 h-3 ${star <= customerRatings.kasir ? 'text-yellow-400 fill-yellow-400' : 'text-slate-600/50 fill-slate-600/20'}`} xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
                                                             ))}
                                                         </div>
                                                     </div>
                                                 </div>
                                                 {customerMessage && (
-                                                    <div className="text-[10px] text-center italic text-emerald-200 bg-emerald-900/20 px-3 py-1.5 rounded-lg border border-emerald-500/10">
+                                                    <div className="text-[9px] text-center italic text-emerald-200 bg-emerald-900/20 px-2 py-0.5 rounded border border-emerald-500/10">
                                                         "{customerMessage}"
                                                     </div>
                                                 )}
@@ -1106,77 +1180,78 @@ function BillingContent() {
                                         )}
                                     </>
                                 ) : (
-                                    <span className="text-[10px] sm:text-xs font-black uppercase tracking-widest">⌛ Menunggu Penilaian Customer...</span>
+                                    <span className="text-[9px] font-black uppercase tracking-widest">⌛ Menunggu Penilaian Customer...</span>
                                 )}
                             </div>
 
                             {/* LUNASKAN BUTTON */}
                             {(() => {
                                 const isQrisWaiting = paymentMethod === 'QRIS' && remainingBalance > 0;
-                                const isButtonDisabled = isSubmitting || isQrisWaiting || (remainingBalance > 0 && (!paymentMethod || Number(paymentAmount) < remainingBalance));
+                                const isButtonDisabled = isSubmitting || (remainingBalance > 0 && (!paymentMethod || Number(paymentAmount) < remainingBalance));
 
                                 return (
-                                    <button
-                                        onClick={() => {
-                                            if (isQrisWaiting) return;
-                                            if (remainingBalance === 0) {
-                                                if (transaction.status === 'PAID' || transaction.status === 'COMPLETED') {
-                                                    handlePaymentDone();
+                                    <div className="space-y-1">
+                                        <button
+                                            onClick={() => {
+                                                if (remainingBalance === 0) {
+                                                    if (transaction.status === 'PAID' || transaction.status === 'COMPLETED') {
+                                                        handlePaymentDone();
+                                                    } else {
+                                                        processPayment();
+                                                    }
                                                 } else {
-                                                    processPayment();
+                                                    setIsConfirmModalOpen(true);
                                                 }
-                                            } else {
-                                                setIsConfirmModalOpen(true);
-                                            }
-                                        }}
-                                        disabled={isButtonDisabled}
-                                        className={`w-full group relative overflow-hidden h-14 sm:h-20 rounded-xl sm:rounded-[2rem] font-black transition-all duration-500 ${
-                                            isQrisWaiting
-                                            ? 'bg-slate-900/90 border-2 border-indigo-500/40 text-indigo-300 cursor-not-allowed shadow-[0_0_30px_rgba(99,102,241,0.2)]'
-                                            : isButtonDisabled
-                                            ? 'bg-white/5 text-white/10 border border-white/5 cursor-not-allowed grayscale'
-                                            : 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-[0_20px_50px_rgba(16,185,129,0.3)] hover:shadow-[0_20px_50px_rgba(16,185,129,0.5)] hover:-translate-y-1 active:translate-y-0.5'
-                                        }`}
-                                    >
-                                        <div className="flex items-center justify-between px-3 sm:px-6 relative z-10">
-                                            <div className="flex items-center gap-2.5 sm:gap-5">
-                                                <div className={`w-9 h-9 sm:w-12 sm:h-12 rounded-lg sm:rounded-xl flex items-center justify-center shadow-inner transition-colors duration-500 ${
-                                                    isQrisWaiting ? 'bg-indigo-500/20 text-indigo-400 border border-indigo-500/30' :
-                                                    isButtonDisabled ? 'bg-white/5' : 'bg-white/20'
-                                                }`}>
-                                                    {isQrisWaiting ? (
-                                                        <QrCode className="w-5 h-5 sm:w-6 sm:h-6 text-indigo-400 animate-pulse" />
-                                                    ) : (
-                                                        <ShieldCheck className={`w-4.5 h-4.5 sm:w-6 sm:h-6 ${remainingBalance === 0 || (paymentMethod && remainingBalance > 0 && Number(paymentAmount) >= remainingBalance) ? 'animate-pulse text-white' : 'text-white/20'}`} />
-                                                    )}
-                                                </div>
-                                                <div className="text-left">
-                                                    <span className={`block text-[8px] sm:text-[10px] font-black uppercase tracking-[0.3em] sm:tracking-[0.4em] mb-0.5 ${
-                                                        isQrisWaiting ? 'text-indigo-400 animate-pulse' : 'opacity-60'
+                                            }}
+                                            disabled={isButtonDisabled}
+                                            className={`w-full group relative overflow-hidden h-12 rounded-xl font-black transition-all duration-300 ${
+                                                isButtonDisabled
+                                                ? 'bg-white/5 text-white/10 border border-white/5 cursor-not-allowed grayscale'
+                                                : isQrisWaiting
+                                                ? 'bg-gradient-to-r from-indigo-600 via-indigo-500 to-purple-600 text-white shadow-lg shadow-indigo-500/30 hover:shadow-indigo-500/50 active:scale-[0.99]'
+                                                : 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-lg shadow-emerald-500/30 hover:shadow-emerald-500/50 active:scale-[0.99]'
+                                            }`}
+                                        >
+                                            <div className="flex items-center justify-between px-3 sm:px-4 relative z-10">
+                                                <div className="flex items-center gap-2.5 min-w-0">
+                                                    <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 transition-colors duration-300 ${
+                                                        isButtonDisabled ? 'bg-white/5' : 'bg-white/20'
                                                     }`}>
-                                                        {isQrisWaiting ? 'OTOMATIS LUNAS SAAT MUTASI MASUK' : remainingBalance === 0 ? 'Verified Paid' : !paymentMethod ? 'Tanyakan ke Customer' : `Metode: ${paymentMethod}`}
-                                                    </span>
-                                                    <span className={`text-base sm:text-xl md:text-2xl font-black tracking-tight leading-none uppercase ${
-                                                        isQrisWaiting ? 'text-indigo-300' : ''
-                                                    }`}>
-                                                        {isQrisWaiting ? 'MENUNGGU SCAN QRIS...' : remainingBalance === 0 ? 'SELESAIKAN MEJA' : !paymentMethod ? 'PILIH METODE BAYAR' : 'LUNASKAN'}
-                                                    </span>
+                                                        {isQrisWaiting ? (
+                                                            <QrCode className="w-4 h-4 text-white animate-pulse" />
+                                                        ) : (
+                                                            <ShieldCheck className={`w-4 h-4 ${remainingBalance === 0 || (paymentMethod && remainingBalance > 0 && Number(paymentAmount) >= remainingBalance) ? 'animate-pulse text-white' : 'text-white/20'}`} />
+                                                        )}
+                                                    </div>
+                                                    <div className="text-left min-w-0">
+                                                        <span className="block text-[7.5px] sm:text-[8px] font-black uppercase tracking-[0.18em] opacity-80 truncate">
+                                                            {isQrisWaiting ? 'AUTO-WEBHOOK AKTIF • BISA MANUAL' : remainingBalance === 0 ? 'Verified Paid' : !paymentMethod ? 'Tanyakan ke Customer' : `Metode: ${paymentMethod}`}
+                                                        </span>
+                                                        <span className="text-sm sm:text-base font-black tracking-tight leading-none uppercase truncate block">
+                                                            {isQrisWaiting ? 'LUNASKAN QRIS (MANUAL)' : remainingBalance === 0 ? 'SELESAIKAN MEJA' : !paymentMethod ? 'PILIH METODE BAYAR' : 'LUNASKAN'}
+                                                        </span>
+                                                    </div>
                                                 </div>
+                                                {isQrisWaiting ? (
+                                                    <div className="flex items-center px-2 py-0.5 bg-white/20 border border-white/30 rounded-md text-[8px] font-black text-white uppercase tracking-widest shrink-0">
+                                                        BYPASS
+                                                    </div>
+                                                ) : (
+                                                    <ChevronRight className="w-5 h-5 opacity-40 group-hover:translate-x-1 transition-transform shrink-0" />
+                                                )}
                                             </div>
-                                            {isQrisWaiting ? (
-                                                <div className="flex items-center gap-2 px-3 py-1 bg-indigo-500/20 border border-indigo-500/30 rounded-xl text-[9px] font-black text-indigo-300 uppercase tracking-widest animate-pulse">
-                                                    <span>STANDBY</span>
-                                                </div>
-                                            ) : (
-                                                <ChevronRight className="w-5 h-5 sm:w-8 sm:h-8 opacity-20 group-hover:translate-x-4 transition-transform duration-500" />
-                                            )}
-                                        </div>
-                                        <div className="absolute inset-0 bg-gradient-to-r from-white/10 to-transparent translate-x-[-100%] group-hover:translate-x-[100%] transition-transform duration-1000 ease-in-out"></div>
-                                        <div className="absolute top-0 left-0 w-full h-full bg-[radial-gradient(circle_at_50%_0%,rgba(255,255,255,0.2),transparent_70%)] opacity-0 group-hover:opacity-100 transition-opacity"></div>
-                                    </button>
+                                            <div className="absolute inset-0 bg-gradient-to-r from-white/10 to-transparent translate-x-[-100%] group-hover:translate-x-[100%] transition-transform duration-1000 ease-in-out"></div>
+                                        </button>
+
+                                        {isQrisWaiting && (
+                                            <p className="text-[8.5px] text-center text-indigo-300/75 font-medium leading-tight">
+                                                💡 Jika HP webhook offline, klik tombol di atas untuk lunaskan manual.
+                                            </p>
+                                        )}
+                                    </div>
                                 );
                             })()}
-                        </div>
+                      </div>
                     </div>
                 </section>
             </main>

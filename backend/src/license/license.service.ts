@@ -109,12 +109,24 @@ MCowBQYDK2VwAyEADenKScMcRxd/GFPnwHLgO26Y3mKwNmtyUR1KPQgLTFI=
   ) {
     this.machineId = this.getOrGenerateMachineId();
 
+    let cachedTrial: any = null;
+    try {
+      const cacheFile = path.join(process.cwd(), 'storage', 'vocml-cache.json');
+      if (fs.existsSync(cacheFile)) {
+        const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+        if (raw && raw.trial) {
+          cachedTrial = raw.trial;
+        }
+      }
+    } catch {}
+
     this.state = {
       status: 'NOT_REGISTERED',
       expiredAt: null,
       daysLeft: 0,
       machineId: this.machineId,
       lastChecked: new Date().toISOString(),
+      trial: cachedTrial,
     };
   }
 
@@ -452,14 +464,19 @@ MCowBQYDK2VwAyEADenKScMcRxd/GFPnwHLgO26Y3mKwNmtyUR1KPQgLTFI=
 
       // License key & expiry SELALU mengikuti hasil terakhir (server / snapshot), tanpa
       // mempertahankan key lama — agar koreksi pengurangan masa aktif langsung berlaku.
-      let trial = lic.trial || this.state.trial || null;
-      if (trial && this.state.trial && trial.quota === this.state.trial.quota) {
-        // Pertahankan sesi yang sudah dipakai lokal jika server VOCML belum menguranginya
-        const localUsed = this.state.trial.used || 0;
-        const serverUsed = trial.used || 0;
-        const effectiveUsed = Math.max(localUsed, serverUsed);
-        trial.used = effectiveUsed;
-        trial.remaining = Math.max(0, trial.quota - effectiveUsed);
+      // Rekonsiliasi kuota sudah dilakukan di vocml-client.ts; di sini cukup pastikan
+      // pemakaian lokal yang belum sempat tersimpan ke cache tidak hilang pada siklus yang sama.
+      let trial = lic.trial ? { ...lic.trial } : (this.state.trial || null);
+      if (trial && this.state.trial) {
+        const prevSrvQ = Number((this.state.trial as any).serverQuota ?? this.state.trial.quota ?? 0);
+        const newSrvQ = Number((trial as any).serverQuota ?? trial.quota ?? 0);
+        if (prevSrvQ === newSrvQ && trial.quota === this.state.trial.quota) {
+          const localUsed = this.state.trial.used || 0;
+          const resolvedUsed = trial.used || 0;
+          const effectiveUsed = Math.max(localUsed, resolvedUsed);
+          trial.used = effectiveUsed;
+          trial.remaining = Math.max(0, trial.quota - effectiveUsed);
+        }
       }
 
       this.state = {
@@ -664,6 +681,49 @@ MCowBQYDK2VwAyEADenKScMcRxd/GFPnwHLgO26Y3mKwNmtyUR1KPQgLTFI=
     return this.state;
   }
 
+  canStartSession(): {
+    allowed: boolean;
+    isQuotaExhausted?: boolean;
+    isLicenseExpired?: boolean;
+    error?: string;
+    billing?: LicenseBilling | null;
+  } {
+    const isLicenseExpired =
+      this.state.status === 'BLOCKED' ||
+      this.state.status === 'EXPIRED' ||
+      this.state.status === 'NOT_REGISTERED' ||
+      (this.state.daysLeft !== undefined && this.state.daysLeft <= 0 && this.state.status !== 'ACTIVE');
+
+    if (isLicenseExpired) {
+      return {
+        allowed: false,
+        isLicenseExpired: true,
+        error:
+          this.state.lockReason ||
+          'Masa aktif lisensi sistem telah berakhir atau aplikasi terkunci. Silakan hubungi kasir atau administrator.',
+        billing: this.getBilling(),
+      };
+    }
+
+    const hasTrial = !!(this.state.trial && this.state.trial.enabled);
+    const prevRemaining =
+      typeof this.state.trial?.remaining === 'number'
+        ? this.state.trial.remaining
+        : 0;
+
+    if (hasTrial && prevRemaining <= 0) {
+      return {
+        allowed: false,
+        isQuotaExhausted: true,
+        error:
+          'Kuota sesi sewa meja telah habis (0 sesi). Silakan hubungi kasir untuk top-up kuota sesi.',
+        billing: this.getBilling(),
+      };
+    }
+
+    return { allowed: true };
+  }
+
   getBilling(): LicenseBilling | null {
     return this.state.billing || null;
   }
@@ -811,7 +871,20 @@ MCowBQYDK2VwAyEADenKScMcRxd/GFPnwHLgO26Y3mKwNmtyUR1KPQgLTFI=
 
       if (res.trial && typeof res.trial.remaining === 'number' && res.trial.remaining < prevRemaining) {
         // Server VOCML memotong kuota secara sukses
-        this.state.trial = res.trial;
+        const prevSrvQ = Number((this.state.trial as any)?.serverQuota ?? res.trial.quota ?? 0);
+        const isSameServerCycle = res.trial.quota === prevSrvQ;
+        if (isSameServerCycle && this.state.trial && this.state.trial.quota !== res.trial.quota) {
+          // Pertahankan tampilan siklus lokal (misal 0/5 -> 1/5) sambil update serverUsed
+          this.state.trial.remaining = newRemaining;
+          this.state.trial.used = newUsed;
+          (this.state.trial as any).serverUsed = res.trial.used || 0;
+        } else {
+          this.state.trial = {
+            ...res.trial,
+            serverQuota: res.trial.quota,
+            serverUsed: res.trial.used || 0,
+          } as any;
+        }
       } else {
         // Server VOCML mengembalikan kuota yang sama (misal karena status active) -> kurangi di state lokal
         if (this.state.trial) {
@@ -824,7 +897,9 @@ MCowBQYDK2VwAyEADenKScMcRxd/GFPnwHLgO26Y3mKwNmtyUR1KPQgLTFI=
             used: 1,
             remaining: newRemaining,
             is_trial: false,
-          };
+            serverQuota: prevRemaining,
+            serverUsed: 0,
+          } as any;
         }
       }
 

@@ -143,6 +143,15 @@ export class Table {
   @Column({ nullable: true })
   bookedByName: string;
 
+  @Column({ type: 'varchar', length: 10, nullable: true })
+  activationPin: string | null;
+
+  @Column({ type: 'varchar', length: 32, unique: true, nullable: true })
+  publicToken: string | null;
+
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  activeSessionSecret: string | null;
+
   @Column({ type: 'int', nullable: true })
   memberId: number | null;
 

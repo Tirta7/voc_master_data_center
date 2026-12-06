@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { usePathname } from 'next/navigation';
 import { AlertTriangle, XCircle, X, Sparkles } from 'lucide-react';
 import { getApiUrl, getSocketUrl } from '@/utils/urlUtils';
 import { socket } from '@/lib/socket';
@@ -23,6 +24,19 @@ interface LicenseState {
 }
 
 export function LicenseBanner() {
+  const pathname = usePathname();
+  const isCustomerRoute = Boolean(
+    pathname &&
+    (
+      pathname.startsWith('/play') ||
+      pathname.startsWith('/self-service') ||
+      pathname.startsWith('/display') ||
+      pathname.startsWith('/receipt') ||
+      pathname.startsWith('/cfd') ||
+      pathname.startsWith('/menu')
+    )
+  );
+
   const [state, setState] = useState<LicenseState | null>(null);
   const [dismissed, setDismissed] = useState(false);
   const [showTrialModal, setShowTrialModal] = useState(false);
@@ -34,6 +48,11 @@ export function LicenseBanner() {
   };
 
   useEffect(() => {
+    if (isCustomerRoute) {
+      setState(null);
+      return;
+    }
+
     const check = async () => {
       try {
         const API_BASE = getApiUrl();
@@ -92,9 +111,9 @@ export function LicenseBanner() {
       clearInterval(interval);
       window.removeEventListener('open_trial_modal', handleOpenTrialModal);
     };
-  }, []);
+  }, [isCustomerRoute]);
 
-  if (!state) return null;
+  if (isCustomerRoute || !state) return null;
   // Jika lisensi dikunci (BLOCKED) atau EXPIRED, halaman diarahkan ke /activate oleh LicenseGuard
   if (state.status === "BLOCKED" || state.status === "EXPIRED") return null;
 

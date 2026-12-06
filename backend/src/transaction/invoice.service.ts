@@ -34,11 +34,18 @@ export class InvoiceService {
       );
     };
 
+    const isSelfService = Boolean(
+      transaction.billingDetails?.selfService ||
+      transaction.remarks?.includes('[SELF-SERVICE QRIS]') ||
+      (Array.isArray(transaction.paymentDetails) && transaction.paymentDetails.some((p: any) => p?.selfService || (p?.note || '').toLowerCase().includes('qris mandiri') || (p?.note || '').toLowerCase().includes('self-service')))
+    );
+
     const lines: string[] = [
       center(settings.businessName.toUpperCase()),
       center(settings.address || ''),
       separator,
       transaction.invoiceNumber,
+      `Layanan   : ${isSelfService ? 'QR MANDIRI (PELANGGAN)' : 'KASIR MANUAL'}`,
       `Payment Date : ${formatDate(transaction.updatedAt)}`,
       `Table : ${transaction.table?.tableName || 'N/A'} - ${transaction.sessionType || 'Open'}`,
       `Customer : ${transaction.customerName || 'General'}`,
@@ -287,8 +294,19 @@ export class InvoiceService {
           ]
         : []),
       `Method : ${transaction.paymentDetails?.[transaction.paymentDetails.length - 1]?.method || 'Cash'}`,
-      `Tendered Amount: Rp. ${Number(transaction.paymentDetails?.reduce((sum: number, p: any) => sum + Number(p.tenderedAmount || p.amount), 0) || transaction.paidAmount).toLocaleString()}`,
-      `Change Money   : Rp. ${Number(transaction.paymentDetails?.reduce((sum: number, p: any) => sum + Number(p.changeAmount || 0), 0) || Math.max(0, Number(transaction.paidAmount) - Number(transaction.grandTotal))).toLocaleString()}`,
+      ...((() => {
+        const lastMethod = (transaction.paymentDetails?.[transaction.paymentDetails.length - 1]?.method || 'Cash').toUpperCase();
+        const isCashMethod = lastMethod === 'CASH' || lastMethod === 'TUNAI';
+        const totalChange = Number(transaction.paymentDetails?.reduce((sum: number, p: any) => sum + Number(p.changeAmount || 0), 0) || 0);
+        const totalTendered = Number(transaction.paymentDetails?.reduce((sum: number, p: any) => sum + Number(p.tenderedAmount || p.amount), 0) || transaction.paidAmount);
+        if (isCashMethod && totalChange > 0) {
+          return [
+            `Tendered Amount: Rp. ${totalTendered.toLocaleString()}`,
+            `Change Money   : Rp. ${totalChange.toLocaleString()}`,
+          ];
+        }
+        return [];
+      })()),
       separator,
       ...(transaction.memberId && transaction.member
         ? (() => {

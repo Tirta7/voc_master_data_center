@@ -15,6 +15,14 @@ import { useBodyScrollLock } from '@/lib/hooks/useBodyScrollLock';
 import { useLanguage } from '@/context/LanguageContext';
 import { useToast } from '@/components/ui/ToastProvider';
 
+const normalizeStation = (s?: string) => {
+    if (!s) return 'KDS';
+    const u = s.toUpperCase().trim();
+    if (['BDS', 'BAR', 'BARTENDER', 'MINUMAN'].includes(u)) return 'BDS';
+    if (['NONE', 'DIRECT', 'STORE'].includes(u)) return 'NONE';
+    return 'KDS';
+};
+
 export default function KitchenBarUnifiedPage() {
     const { user } = useAuth();
     const router = useRouter();
@@ -132,7 +140,7 @@ export default function KitchenBarUnifiedPage() {
             
             // Check if any item belongs to KDS or BDS
             const matchingItems = (data.items || []).filter(
-                (i: any) => ['KDS', 'BDS'].includes(i.station?.toUpperCase())
+                (i: any) => ['KDS', 'BDS'].includes(normalizeStation(i.station))
             );
 
             if (matchingItems.length > 0) {
@@ -233,7 +241,7 @@ export default function KitchenBarUnifiedPage() {
                 return { ...o, items: newItems };
             }).filter(Boolean) as any[]);
 
-            if (audioEnabledRef.current && ['KDS', 'BDS'].includes(itemStation)) {
+            if (audioEnabledRef.current && ['KDS', 'BDS'].includes(normalizeStation(itemStation))) {
                 playBeep(true);
                 setTimeout(() => stopBeep(), 1000);
                 const location = data.tableName || 'MEJA';
@@ -247,7 +255,7 @@ export default function KitchenBarUnifiedPage() {
             const station = selectedStationRef.current;
             console.log('[KDS][Socket] Cancellation Requested:', data);
             const itemFoundInStation = ordersRef.current.some(o =>
-                (o.items || []).some((i: any) => i.id === data.id && ['KDS', 'BDS'].includes(i.station?.toUpperCase()))
+                (o.items || []).some((i: any) => i.id === data.id && ['KDS', 'BDS'].includes(normalizeStation(i.station)))
             );
 
             setOrders((prev) => prev.map(o => {
@@ -261,7 +269,7 @@ export default function KitchenBarUnifiedPage() {
                 return o;
             }));
 
-            if (['KDS', 'BDS'].includes(data.station?.toUpperCase()) && itemFoundInStation) {
+            if (['KDS', 'BDS'].includes(normalizeStation(data.station)) && itemFoundInStation) {
                 const location = data.tableName || (data.tableId ? `Meja ${data.tableId}` : 'Pesanan Tanpa Meja');
                 const alertText = `PERHATIAN! ADA PERMINTAAN BATAL DI ${location}. MENU: ${data.itemName}. HARAP TINDAK LANJUTI SEGERA.`;
                 setCancellationAlert({ ...data, alertText });
@@ -330,7 +338,7 @@ export default function KitchenBarUnifiedPage() {
             // We KEEP full items to preserve cross-station status visibility
             const filteredOrders = res.data.filter((order: any) =>
                 (order.items || []).some((i: any) => 
-                    ['KDS', 'BDS'].includes(i.station?.toUpperCase()) && 
+                    ['KDS', 'BDS'].includes(normalizeStation(i.station)) && 
                     !['DONE', 'CANCELLED'].includes(i.status?.toUpperCase() || '')
                 )
             );
@@ -352,7 +360,7 @@ export default function KitchenBarUnifiedPage() {
             const res = await axios.get(`/cafe/orders/history`);
             // Keeping all items for history logic, but will filter in UI
             const filteredHistory = res.data.filter((order: any) =>
-                order.items.some((i: any) => ['KDS', 'BDS'].includes(i.station?.toUpperCase()))
+                order.items.some((i: any) => ['KDS', 'BDS'].includes(normalizeStation(i.station)))
             );
             setHistoryOrders(filteredHistory.sort((a: any, b: any) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()));
             fetchStationSummary();
@@ -387,7 +395,7 @@ export default function KitchenBarUnifiedPage() {
             const s = item.status?.toUpperCase() || '';
             if (s === 'DONE' || s === 'CANCELLED') return;
             // In Unified mode, include both
-            if (item.station && !['KDS', 'BDS'].includes(item.station?.toUpperCase())) return;
+            if (item.station && !['KDS', 'BDS'].includes(normalizeStation(item.station))) return;
 
             const isInProcessingFamily = ['PROCESSING', 'CANCEL_REQUESTED', 'CANCEL_REJECTED'].includes(s);
             const isReadyToFinish = s === 'PROCESSING'; // Only pure PROCESSING can be finished
@@ -1144,8 +1152,8 @@ export default function KitchenBarUnifiedPage() {
 
                                     {/* Items */}
                                     <div className="px-3 py-2 flex flex-col gap-0">
-                                        {(order.items || []).filter((i: any) => ['KDS', 'BDS'].includes(i.station?.toUpperCase())).map((item: any, idx: number) => {
-                                            const isKDS = item.station?.toUpperCase() !== 'BDS';
+                                        {(order.items || []).filter((i: any) => ['KDS', 'BDS'].includes(normalizeStation(i.station))).map((item: any, idx: number) => {
+                                            const isKDS = normalizeStation(item.station) !== 'BDS';
                                             const isDone = item.status === 'DONE';
                                             const isCancelReq = item.status === 'CANCEL_REQUESTED';
                                             const isCancelRej = item.status === 'CANCEL_REJECTED';

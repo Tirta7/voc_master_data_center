@@ -104,6 +104,105 @@ export class BilliardController {
     return this.billiardService.getTableById(id);
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  CUSTOMER SELF-SERVICE ENDPOINTS (PUBLIC) - SYNC
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  @Get('self-service/table/:idOrToken')
+  async getSelfServiceTable(
+    @Param('idOrToken') idOrToken: string,
+    @Query('sessionSecret') sessionSecret?: string,
+  ) {
+    return this.billiardService.getSelfServiceTableInfo(idOrToken, sessionSecret);
+  }
+
+  @Get('self-service/table/:idOrToken/my-orders')
+  async getSelfServiceMyOrders(
+    @Param('idOrToken') idOrToken: string,
+    @Query('sessionSecret') sessionSecret?: string,
+  ) {
+    return this.billiardService.getSelfServiceMyOrders(idOrToken, sessionSecret);
+  }
+
+  @Post('self-service/table/:idOrToken/order')
+  async createSelfServiceOrder(
+    @Param('idOrToken') idOrToken: string,
+    @Body() body: { customerName: string; packageId: number; durationMinutes?: number; pin?: string },
+  ) {
+    return this.billiardService.createSelfServiceOrder(idOrToken, body);
+  }
+
+  @Post('self-service/table/:idOrToken/claim-session')
+  async claimSession(
+    @Param('idOrToken') idOrToken: string,
+    @Body('identifier') identifier: string,
+  ) {
+    return this.billiardService.claimSession(idOrToken, identifier);
+  }
+
+  @Get('self-service/order/:orderId/status')
+  async getSelfServiceOrderStatus(@Param('orderId', ParseIntPipe) orderId: number) {
+    return this.billiardService.getSelfServiceOrderStatus(orderId);
+  }
+
+  @Get('self-service/table/:id/qr')
+  async getTableQr(
+    @Param('id', ParseIntPipe) id: number,
+    @Request() req: any,
+  ) {
+    const origin = req.headers.origin || req.headers.referer || `http://${req.headers.host}`;
+    return this.billiardService.getTableQrCode(id, origin);
+  }
+
+  @Post('tables/:id/regenerate-token')
+  @UseGuards(AuthGuard('jwt'))
+  async regenerateTableToken(@Param('id', ParseIntPipe) id: number) {
+    return this.billiardService.regenerateTableToken(id);
+  }
+
+  @Post('tables/consolidate')
+  async consolidateTables() {
+    await this.billiardService.consolidateActiveTableTransactions();
+    return { success: true, message: 'Konsolidasi tagihan meja berhasil disatukan.' };
+  }
+
+  @Get('self-service/menu')
+  async getSelfServiceMenu() {
+    return this.billiardService.getSelfServiceMenu();
+  }
+
+  @Post('self-service/table/:idOrToken/cafe-order')
+  async createSelfServiceCafeOrder(
+    @Param('idOrToken') idOrToken: string,
+    @Body() body: { customerName?: string; items: { id: number; quantity: number; note?: string }[]; sessionSecret?: string },
+  ) {
+    return this.billiardService.createSelfServiceCafeOrder(idOrToken, body);
+  }
+
+  @Post('self-service/table/:idOrToken/extend-order')
+  async createSelfServiceExtendOrder(
+    @Param('idOrToken') idOrToken: string,
+    @Body() body: { packageId?: number; durationMinutes?: number; sessionSecret?: string },
+  ) {
+    return this.billiardService.createSelfServiceExtendOrder(idOrToken, body);
+  }
+
+  @Post('self-service/table/:idOrToken/pay-bill-order')
+  async createSelfServiceBillPaymentOrder(
+    @Param('idOrToken') idOrToken: string,
+    @Body() body: { sessionSecret?: string },
+  ) {
+    return this.billiardService.createSelfServiceBillPaymentOrder(idOrToken, body?.sessionSecret);
+  }
+
+  @Post('self-service/table/:idOrToken/notify-cashier-arrival')
+  async notifyCashierArrival(
+    @Param('idOrToken') idOrToken: string,
+    @Body() body: { sessionSecret?: string },
+  ) {
+    return this.billiardService.notifyCashierArrival(idOrToken, body?.sessionSecret);
+  }
+
   @Get('packages')
   @UseGuards(AuthGuard('jwt'))
   async getPackages(@Query('all') all?: string) {
@@ -204,22 +303,15 @@ export class BilliardController {
     // Anti-spam sesungguhnya sudah ada di BilliardService.lastCommandAt (v17.2).
     const isOn = body?.isOn === true;
 
-    // 🛡️ Jika hendak menyalakan lampu meja (isOn === true), pastikan kuota trial belum habis
+    // 🛡️ Jika hendak menyalakan lampu meja (isOn === true), pastikan kuota sewa & lisensi tersedia
     if (isOn) {
-      const state = this.licenseService.getState();
-      const isTrialExhausted =
-        state.trial &&
-        state.trial.enabled &&
-        state.trial.remaining <= 0 &&
-        state.status !== 'ACTIVE' &&
-        state.status !== 'GRACE';
-
-      if (isTrialExhausted) {
+      const licenseCheck = this.licenseService.canStartSession();
+      if (!licenseCheck.allowed) {
         throw new ForbiddenException({
           statusCode: 403,
-          error: 'TRIAL_EXHAUSTED',
-          message: 'Kuota coba gratis Anda telah habis. Silakan pilih paket lisensi atau klaim kode voucher untuk menyalakan meja.',
-          billing: state.billing || this.licenseService.getBilling(),
+          error: licenseCheck.isQuotaExhausted ? 'TRIAL_EXHAUSTED' : 'LICENSE_EXPIRED',
+          message: licenseCheck.error || 'Kuota sesi sewa meja telah habis. Silakan pilih paket lisensi atau klaim kode voucher untuk menyalakan meja.',
+          billing: licenseCheck.billing || this.licenseService.getBilling(),
           trialExhausted: true,
           locked: false,
         });
@@ -282,19 +374,6 @@ export class BilliardController {
     },
     @Request() req: any,
   ) {
-    // 🛡️ Proteksi Lisensi VOC ML & Pemotongan Kuota Trial
-    const trialRes = await this.licenseService.consumeTrial();
-    if (!trialRes.allowed) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'TRIAL_EXHAUSTED',
-        message: trialRes.error || 'Kuota coba gratis Anda telah habis. Silakan pilih paket lisensi atau klaim kode voucher untuk melanjutkan.',
-        billing: trialRes.billing || this.licenseService.getBilling(),
-        trialExhausted: true,
-        locked: false, // JANGAN kunci seluruh layar /activate; biarkan meja aktif berjalan dan tampilkan popup
-      });
-    }
-
     this.logger.log(
       `BilliardController.startSession: ${id}, user: ${req.user.id}, customer: ${body.customerName}, pkg: ${body.packageId}, member: ${body.memberId}, voucher: ${body.voucherCode || 'none'}`,
     );

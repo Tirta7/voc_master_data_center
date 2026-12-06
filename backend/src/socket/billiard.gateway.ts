@@ -138,6 +138,9 @@ export class BilliardGateway
   // Method to broadcast table status changes
   broadcastTableUpdate(tableData: any) {
     this.server.emit('tableUpdate', tableData);
+    this.server.emit('table_update', tableData);
+    this.server.emit('table_stopped', tableData);
+    this.server.emit('table_status_changed', tableData);
     this.mqttService.broadcastTableUpdate(tableData);
     this.eventEmitter.emit('table.update', tableData);
   }
@@ -185,6 +188,31 @@ export class BilliardGateway
   broadcastWarning(title: string, message: string, tableId?: number) {
     this.server.emit('warningNotification', { title, message, tableId });
     this.mqttService.broadcastWarning({ title, message, tableId });
+  }
+
+  broadcastCustomerLicenseBlocked(payload: {
+    tableId: number;
+    tableName: string;
+    customerName: string;
+    reason: string;
+    message?: string;
+  }) {
+    this.server.emit('customer_license_blocked', payload);
+    this.server.emit('warningNotification', {
+      title: '⚠️ Kuota Sesi Sewa Habis',
+      message: `Tamu "${payload.customerName || 'Pelanggan'}" di ${payload.tableName} mencoba sewa meja, namun kuota sesi sewa habis!`,
+      tableId: payload.tableId,
+    });
+  }
+
+  broadcastCustomerAtCashier(payload: {
+    tableId: number;
+    tableName: string;
+    customerName: string;
+    unpaidAmount: number;
+    timestamp: string;
+  }) {
+    this.server.emit('customer_at_cashier', payload);
   }
 
   broadcastWaitingListUpdate(data: any) {

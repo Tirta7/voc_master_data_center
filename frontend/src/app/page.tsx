@@ -46,7 +46,7 @@ export default function Dashboard() {
   const tables = billiardTables;
   const loading = loadingBilliard;
 
-  const { showToast } = useToast();
+  const { showToast, removeToastsByTableId } = useToast();
   const router = useRouter();
   const { showConfirm, showAlert } = useAlert();
   const { t } = useLanguage();
@@ -94,6 +94,18 @@ export default function Dashboard() {
     };
     socket.on('license_updated', onLicenseUpdated);
 
+    const onCustomerLicenseBlocked = (data: any) => {
+      if (data) {
+        showAlert(
+          '⚠️ Tamu Terhalang Kuota Sesi',
+          `Tamu "${data.customerName || 'Pelanggan'}" di ${data.tableName || 'Meja'} mencoba sewa meja, namun kuota sesi sewa habis (0 sesi)! Segera top-up kuota lisensi agar meja dapat dimainkan.`,
+          { variant: 'warning' }
+        );
+        setShowTrialExhaustedModal(true);
+      }
+    };
+    socket.on('customer_license_blocked', onCustomerLicenseBlocked);
+
     const onWebhookPayment = (data: any) => {
       if (data) {
         showAlert(
@@ -111,6 +123,7 @@ export default function Dashboard() {
 
     return () => {
       socket.off('license_updated', onLicenseUpdated);
+      socket.off('customer_license_blocked', onCustomerLicenseBlocked);
       socket.off('payment_webhook_received', onWebhookPayment);
       window.removeEventListener('open_trial_modal', handleOpenTrialModal);
     };
@@ -227,6 +240,56 @@ export default function Dashboard() {
     return () => { socket.off('receive_chat', handleChat); };
   }, [isChatOpen]);
 
+  // --- Real-time Customer Arrival at Cashier Notification ---
+  useEffect(() => {
+    const handleCustomerAtCashier = (data: any) => {
+      // 🛡️ GUARD: Hanya tampilkan toast jika berada di dashboard kasir
+      if (typeof window !== 'undefined') {
+        const p = window.location.pathname;
+        if (p.startsWith('/display') || p.startsWith('/play') || p.startsWith('/self-service') || p.startsWith('/receipt')) return;
+      }
+      try {
+        const audio = new Audio('/sounds/payment-success.mp3');
+        audio.play().catch(() => {});
+      } catch (e) {}
+
+      const isExtendNotice = Boolean(
+        data?.isExtend ||
+        data?.status === 'in_use' ||
+        data?.status === 'warning'
+      );
+
+      showToast(
+        isExtendNotice ? `⏱️ Customer Ingin Extend di Kasir!` : `🔔 Customer di Depan Kasir!`,
+        isExtendNotice
+          ? `Pelanggan "${data?.customerName || 'Tamu'}" di ${data?.tableName || 'Meja'} sudah di depan kasir untuk perpanjang waktu (extend)!`
+          : `Pelanggan "${data?.customerName || 'Tamu'}" di ${data?.tableName || 'Meja'} sudah di depan kasir untuk membayar tagihan Rp ${Number(data?.unpaidAmount || 0).toLocaleString('id-ID')}!`,
+        'info',
+        data?.tableId
+      );
+    };
+
+    const handleClearServedTable = (data: any) => {
+      const targetTableId = data?.tableId || data?.id;
+      if (targetTableId && typeof removeToastsByTableId === 'function') {
+        removeToastsByTableId(targetTableId);
+      }
+    };
+
+    socket.on('customer_at_cashier', handleCustomerAtCashier);
+    socket.on('customer_served_cashier', handleClearServedTable);
+    socket.on('table_released', handleClearServedTable);
+    socket.on('table_closed', handleClearServedTable);
+    socket.on('payment_notification_success', handleClearServedTable);
+    return () => {
+      socket.off('customer_at_cashier', handleCustomerAtCashier);
+      socket.off('customer_served_cashier', handleClearServedTable);
+      socket.off('table_released', handleClearServedTable);
+      socket.off('table_closed', handleClearServedTable);
+      socket.off('payment_notification_success', handleClearServedTable);
+    };
+  }, [showToast, removeToastsByTableId]);
+
   // ── Derived filtered tables ────────────────────────────────────────────────
   const isRestrictedRole = React.useMemo(() => {
     const role = user?.role?.toUpperCase() || '';
@@ -335,14 +398,20 @@ export default function Dashboard() {
 
   // ── Action handlers ───────────────────────────────────────────────────────
   const handleToggleLight = React.useCallback(async (id: number, isOn: boolean) => {
-    // 🛡️ Jika hendak menyalakan lampu (isOn === true), pastikan kuota trial belum habis
+    // 🛡️ Jika hendak menyalakan lampu (isOn === true), pastikan kuota sewa & lisensi tersedia
     if (isOn) {
-      const isTrialExhausted =
+      const isQuotaExhausted = Boolean(
         licenseState?.trial &&
         licenseState.trial.enabled &&
-        licenseState.trial.remaining <= 0 &&
-        licenseState.status !== 'ACTIVE' &&
-        licenseState.status !== 'GRACE';
+        licenseState.trial.remaining <= 0
+      );
+      const isLicenseExpired = Boolean(
+        licenseState?.status === 'EXPIRED' ||
+        licenseState?.status === 'BLOCKED' ||
+        licenseState?.status === 'NOT_REGISTERED' ||
+        (licenseState?.daysLeft !== undefined && licenseState.daysLeft <= 0 && licenseState?.status !== 'ACTIVE')
+      );
+      const isTrialExhausted = isQuotaExhausted || isLicenseExpired;
 
       if (isTrialExhausted) {
         if (licenseState?.billing) {
@@ -369,13 +438,19 @@ export default function Dashboard() {
   }, [optimisticUpdateTable, licenseState]);
 
   const openStartModal = React.useCallback((id: number) => {
-    // 🛡️ Cek kuota trial: jika sisa kuota trial 0 dan bukan lisensi aktif/grace
-    const isTrialExhausted =
+    // 🛡️ Cek kuota sesi sewa & status lisensi
+    const isQuotaExhausted = Boolean(
       licenseState?.trial &&
       licenseState.trial.enabled &&
-      licenseState.trial.remaining <= 0 &&
-      licenseState.status !== 'ACTIVE' &&
-      licenseState.status !== 'GRACE';
+      licenseState.trial.remaining <= 0
+    );
+    const isLicenseExpired = Boolean(
+      licenseState?.status === 'EXPIRED' ||
+      licenseState?.status === 'BLOCKED' ||
+      licenseState?.status === 'NOT_REGISTERED' ||
+      (licenseState?.daysLeft !== undefined && licenseState.daysLeft <= 0 && licenseState?.status !== 'ACTIVE')
+    );
+    const isTrialExhausted = isQuotaExhausted || isLicenseExpired;
 
     if (isTrialExhausted) {
       if (licenseState?.billing) {

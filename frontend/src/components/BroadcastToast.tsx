@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { usePathname } from 'next/navigation';
 import { X, AlertTriangle, Info, CheckCircle, AlertOctagon, ShieldCheck } from 'lucide-react';
 import { getApiUrl, getSocketUrl } from '@/utils/urlUtils';
 import { socket } from '@/lib/socket';
@@ -42,6 +43,19 @@ function saveLastShown(map: Record<string, number>) {
 }
 
 export function BroadcastToast() {
+  const pathname = usePathname();
+  const isCustomerRoute = Boolean(
+    pathname &&
+    (
+      pathname.startsWith('/play') ||
+      pathname.startsWith('/self-service') ||
+      pathname.startsWith('/display') ||
+      pathname.startsWith('/receipt') ||
+      pathname.startsWith('/cfd') ||
+      pathname.startsWith('/menu')
+    )
+  );
+
   const [messages, setMessages] = useState<BroadcastMessage[]>([]);
   const [visibleKeys, setVisibleKeys] = useState<string[]>([]);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -211,8 +225,15 @@ export function BroadcastToast() {
     evaluate();
   }, [evaluate, hide]);
 
-  // Init: riwayat + snapshot awal + SSE real-time
+  // Init: riwayat + snapshot awal + SSE real-time (hanya untuk halaman internal staf/kasir, bukan customer)
   useEffect(() => {
+    if (isCustomerRoute) {
+      setMessages([]);
+      setVisibleKeys([]);
+      setRenewedPopup(null);
+      return;
+    }
+
     lastShownRef.current = loadLastShown();
     const API_BASE = getApiUrl();
     fetch(`${API_BASE}/api/license/messages`).then(r => r.json()).then(applyMessages).catch(() => {});
@@ -255,7 +276,9 @@ export function BroadcastToast() {
       clearInterval(tick);
       Object.values(hideTimersRef.current).forEach(clearTimeout);
     };
-  }, [applyMessages, evaluate, showRenewedPopup]);
+  }, [applyMessages, evaluate, showRenewedPopup, isCustomerRoute]);
+
+  if (isCustomerRoute) return null;
 
   const visible = messages.filter(m => visibleKeys.includes(msgKey(m)));
   if (visible.length === 0 && !renewedPopup) return null;

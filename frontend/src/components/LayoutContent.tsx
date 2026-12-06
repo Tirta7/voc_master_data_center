@@ -28,6 +28,13 @@ function MqttListeners() {
     useEffect(() => { showToastRef.current = showToast; });
 
     useEffect(() => {
+        if (typeof window !== 'undefined') {
+            const p = window.location.pathname;
+            if (p.startsWith('/display') || p.startsWith('/play') || p.startsWith('/self-service') || p.startsWith('/receipt')) {
+                return;
+            }
+        }
+
         const unsubWarning = subscribe('billiard/notifications/warning', (data) => {
             showToastRef.current(data.title, data.message, 'warning', data.tableId);
         });
@@ -78,11 +85,12 @@ export default function LayoutContent({ children }: { children: React.ReactNode 
     const isDisplayPage = pathname?.startsWith('/display');
     const isBillingPage = pathname === '/billing';
     const isActivatePage = pathname?.startsWith('/activate'); // ← halaman lisensi, tidak butuh login
+    const isPlayPage = pathname?.startsWith('/play') || pathname?.startsWith('/self-service'); // ← halaman customer self-service di meja
     const isDashboard = pathname === '/'; // The Rental Station page
     const isCafePage = pathname === '/cafe'; // Cafe table management
-    const isVibrантPage = isDashboard || isCafePage; // Pages with full-bleed purple header
-    const isPublicPage = isAuthPage || isDisplayPage || isActivatePage;
-    const hideSidebar = isDisplayPage || isBillingPage || isAuthPage || isActivatePage;
+    const isVibrantPage = isDashboard || isCafePage; // Pages with full-bleed purple header
+    const isPublicPage = isAuthPage || isDisplayPage || isActivatePage || isPlayPage;
+    const hideSidebar = isDisplayPage || isBillingPage || isAuthPage || isActivatePage || isPlayPage;
     
     // As long as they are logged in (or public), let them render.
     // Specific page permissions are handled by their respective components or the Sidebar.
@@ -145,9 +153,9 @@ export default function LayoutContent({ children }: { children: React.ReactNode 
                 <MqttProvider>
                     <RealtimeDataProvider>
                         <MqttListeners />
-                        <div className={`flex max-w-full w-full min-h-screen ${hideSidebar ? 'bg-[#020617]' : isVibrантPage ? 'bg-transparent' : 'bg-slate-50'} print:bg-white print:p-0`}>
+                        <div className={`flex max-w-full w-full min-h-screen ${hideSidebar ? 'bg-[#020617]' : isVibrantPage ? 'bg-transparent' : 'bg-slate-50'} print:bg-white print:p-0`}>
                             {/* Smooth Gradient Blur for Dynamic Island (Mobile) - Hidden on vibrant pages */}
-                            {!hideSidebar && !isVibrантPage && (
+                            {!hideSidebar && !isVibrantPage && (
                                 <div 
                                     className="fixed top-0 left-0 right-0 h-[calc(env(safe-area-inset-top)+40px)] z-[60] lg:hidden pointer-events-none"
                                     style={{
@@ -168,7 +176,7 @@ export default function LayoutContent({ children }: { children: React.ReactNode 
                             {user && !hideSidebar && <ShiftOvertimeNotifier />}
                             {user && <RedeemNotificationOverlay />}
                             {user && !hideSidebar && <CheckoutQrHost userName={user.name} onLogout={logout} />}
-                            <div className={`flex-1 min-w-0 max-w-full min-h-screen transition-all duration-300 print:m-0 print:p-0 print:bg-white ${(hideSidebar || isVibrантPage) ? '' : 'pt-[env(safe-area-inset-top)]'} lg:pt-0 ${user && isOpen && !hideSidebar ? 'lg:ml-52' : 'lg:ml-0'}`}>
+                            <div className={`flex-1 min-w-0 max-w-full min-h-screen transition-all duration-300 print:m-0 print:p-0 print:bg-white ${(hideSidebar || isVibrantPage) ? '' : 'pt-[env(safe-area-inset-top)]'} lg:pt-0 ${user && isOpen && !hideSidebar ? 'lg:ml-52' : 'lg:ml-0'}`}>
                                 {user && !hideSidebar && <InstallmentNotificationBanner />}
                                 {user && !hideSidebar && <SettlementWarningBanner />}
                                 {children}

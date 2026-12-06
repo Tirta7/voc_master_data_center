@@ -469,13 +469,19 @@ export default function CafeDashboardPage() {
 
     // ── Action handlers ───────────────────────────────────────────────────────
     const handleStart = (id: number, customerName: string = '') => {
-        // 🛡️ Cek kuota trial: jika sisa kuota trial 0 dan bukan lisensi aktif/grace
-        const isTrialExhausted =
+        // 🛡️ Cek kuota sesi sewa & status lisensi
+        const isQuotaExhausted = Boolean(
             licenseState?.trial &&
             licenseState.trial.enabled &&
-            licenseState.trial.remaining <= 0 &&
-            licenseState.status !== 'ACTIVE' &&
-            licenseState.status !== 'GRACE';
+            licenseState.trial.remaining <= 0
+        );
+        const isLicenseExpired = Boolean(
+            licenseState?.status === 'EXPIRED' ||
+            licenseState?.status === 'BLOCKED' ||
+            licenseState?.status === 'NOT_REGISTERED' ||
+            (licenseState?.daysLeft !== undefined && licenseState.daysLeft <= 0 && licenseState?.status !== 'ACTIVE')
+        );
+        const isTrialExhausted = isQuotaExhausted || isLicenseExpired;
 
         if (isTrialExhausted) {
             if (licenseState?.billing) {

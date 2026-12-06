@@ -257,7 +257,7 @@ export const RealtimeDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
     }, [cafeTables]);
 
     // ── Fetch helpers ──────────────────────────────────────────────────────────
-    const { showToast } = useToast();
+    const { showToast, removeToastsByTableId } = useToast();
 
     const refetchBilliard = useCallback(async () => {
         if (billiardFetchInProgress.current) return;
@@ -266,7 +266,35 @@ export const RealtimeDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
             const res = await axios.get(`/billiard/tables`, {
                 timeout: 10000, // 10s timeout
             });
-            setBilliardTables(sortByName(res.data));
+            setBilliardTables(prev => {
+                const incoming = res.data;
+                if (!Array.isArray(incoming)) return prev;
+                // Merge incoming tables with prev so that active UI state (such as customerAtCashier) isn't wiped out
+                const merged = incoming.map((newT: any) => {
+                    const oldT = prev.find(p => p.id === newT.id);
+                    if (!oldT) return newT;
+                    // Preserve customerAtCashier if incoming doesn't have it or while same active transaction is still waiting
+                    const isSameTx = Boolean(
+                        oldT.activeTransaction?.id &&
+                        newT.activeTransaction?.id &&
+                        oldT.activeTransaction.id === newT.activeTransaction.id
+                    );
+                    const isNowAvailable = newT.status?.toLowerCase() === 'available';
+                    const customerAtCashier = isNowAvailable
+                        ? false
+                        : (newT.customerAtCashier !== undefined
+                            ? newT.customerAtCashier
+                            : (isSameTx ? (oldT as any).customerAtCashier : false));
+                    return {
+                        ...oldT,
+                        ...newT,
+                        customerAtCashier,
+                        customerAtCashierTxId: newT.customerAtCashierTxId || (isSameTx ? (oldT as any).customerAtCashierTxId : null),
+                        customerAtCashierTime: newT.customerAtCashierTime || (isSameTx ? (oldT as any).customerAtCashierTime : null),
+                    };
+                });
+                return sortByName(merged);
+            });
             setLastUpdated(new Date());
         } catch (err) {
             console.error('[RealtimeData] billiard fetch failed:', err);
@@ -559,13 +587,24 @@ export const RealtimeDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
                     }
                 }
                 // If newTxId is different or null, we MUST replace entirely (or clear)
-                else {
+                else if (updated.activeTransaction !== undefined) {
                     finalTx = updated.activeTransaction || null;
+                } else {
+                    // Shallow update: preserve existing transaction data!
+                    finalTx = t.activeTransaction;
                 }
 
                 const isNowAvailable = updated.status?.toLowerCase() === 'available';
+                const isNewTx = Boolean(
+                    finalTx?.id &&
+                    t.activeTransaction?.id &&
+                    finalTx.id !== t.activeTransaction.id
+                );
                 if (isNowAvailable) {
                     finalTx = null;
+                    if (typeof removeToastsByTableId === 'function') {
+                        removeToastsByTableId(updated.id);
+                    }
                 }
 
                 return {
@@ -573,6 +612,12 @@ export const RealtimeDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
                     ...updated,
                     status: updated.status || t.status,
                     activeTransaction: finalTx,
+                    customerAtCashier: (isNowAvailable || isNewTx)
+                        ? false
+                        : (updated.customerAtCashier !== undefined ? updated.customerAtCashier : t.customerAtCashier),
+                    customerAtCashierTime: (isNowAvailable || isNewTx)
+                        ? null
+                        : (updated.customerAtCashierTime || (isNewTx ? null : t.customerAtCashierTime)),
                     // Ensure totals and names are correctly derived
                     grandTotal: isNowAvailable ? 0 : (updated.grandTotal ?? finalTx?.grandTotal ?? t.grandTotal),
                     customerName: isNowAvailable ? null : (finalTx?.customerName || updated.customerName || t.customerName),
@@ -911,8 +956,22 @@ export const RealtimeDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
             });
         };
 
-        // Hardware Failure Alert: Persisten, tidak auto-close, harus ditutup manual oleh kasir
+        // Hardware / Staff Failure Alert: Persisten, hanya untuk staf kasir yang login
         const onWarningNotification = (data: any) => {
+            // 🛡️ SECURITY & UX GUARD: Jangan pernah tampilkan notifikasi staf/kasir ke layar CFD (/display), HP pelanggan (/play/...), dll
+            if (!user) return;
+            if (typeof window !== 'undefined') {
+                const p = window.location.pathname;
+                if (
+                    p.startsWith('/display') ||
+                    p.startsWith('/play') ||
+                    p.startsWith('/self-service') ||
+                    p.startsWith('/receipt')
+                ) {
+                    return;
+                }
+            }
+
             showToast(
                 data.title || '⚠️ Peringatan Hardware',
                 data.message || 'Periksa koneksi unit di lapangan.',
@@ -922,6 +981,9 @@ export const RealtimeDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
         };
 
         socket.on('tableUpdate', onTableUpdate);
+        socket.on('table_released', (d: any) => { if (typeof removeToastsByTableId === 'function' && (d?.tableId || d?.id)) removeToastsByTableId(d.tableId || d.id); });
+        socket.on('table_closed', (d: any) => { if (typeof removeToastsByTableId === 'function' && (d?.tableId || d?.id)) removeToastsByTableId(d.tableId || d.id); });
+        socket.on('payment_notification_success', (d: any) => { if (typeof removeToastsByTableId === 'function' && (d?.tableId || d?.id)) removeToastsByTableId(d.tableId || d.id); });
         socket.on('heartbeat', onHeartbeat);
         socket.on('transactionUpdated', onTransactionUpdated);
         socket.on('orderItemUpdated', onOrderItemUpdated);

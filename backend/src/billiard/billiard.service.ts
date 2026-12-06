@@ -7,10 +7,11 @@ import {
   forwardRef,
   BadRequestException,
   ConflictException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { RedisService } from '../redis/redis.service';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Not, IsNull, DataSource, In } from 'typeorm';
+import { Repository, Not, IsNull, DataSource, In, MoreThanOrEqual } from 'typeorm';
 import { ClientProxy } from '@nestjs/microservices';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { OnEvent, EventEmitter2 } from '@nestjs/event-emitter';
@@ -37,6 +38,10 @@ import { AIService } from '../ai/ai.service';
 import { VoucherService } from '../voucher/voucher.service';
 import { Member } from '../member/entities/member.entity';
 import { AssetCategory } from '../category/entities/category.entity';
+import * as QRCode from 'qrcode';
+import { QrisUtil } from '../license/qris.util';
+import { LicenseService } from '../license/license.service';
+import * as crypto from 'crypto';
 
 @Injectable()
 export class BilliardService implements OnModuleInit {
@@ -67,6 +72,7 @@ export class BilliardService implements OnModuleInit {
     private readonly memberRepository: Repository<Member>,
     private readonly voucherService: VoucherService,
     private readonly eventEmitter: EventEmitter2,
+    private readonly licenseService: LicenseService,
   ) { }
 
   private packagesCache: { data: BilliardPackage[]; expiry: number } | null = null;
@@ -109,6 +115,62 @@ export class BilliardService implements OnModuleInit {
     this.macTableCache.clear();
     this.espnowMacIdCache.clear(); // ✅ Reset fast cache juga
     this.logger.debug('MAC-to-Table cache cleared.');
+  }
+
+  // 🛎️ In-memory fallback & state cache untuk antrean customer di depan meja kasir
+  private customerAtCashierMap = new Map<number, {
+    tableId: number;
+    transactionId?: number;
+    timestamp: string;
+    isExtend: boolean;
+  }>();
+
+  extractBillingDetailsArray(raw: any): any[] {
+    if (!raw) return [];
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === 'object') {
+      if (Array.isArray(raw.segments)) return raw.segments;
+      if (Array.isArray(raw.items)) return raw.items;
+      if (raw.title || raw.name) return [raw];
+    }
+    if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(raw);
+        return this.extractBillingDetailsArray(parsed);
+      } catch (e) {}
+    }
+    return [];
+  }
+
+  async getCustomerAtCashierState(tableId: number, currentTxId?: number) {
+    let state = this.customerAtCashierMap.get(tableId);
+    if (!state) {
+      try {
+        state = await this.redisService.get(`customer_at_cashier:${tableId}`);
+        if (state) {
+          this.customerAtCashierMap.set(tableId, state);
+        }
+      } catch (e) {}
+    }
+    if (state) {
+      if (currentTxId && state.transactionId && state.transactionId !== currentTxId) {
+        this.customerAtCashierMap.delete(tableId);
+        this.redisService.del(`customer_at_cashier:${tableId}`).catch(() => {});
+        return null;
+      }
+      return state;
+    }
+    return null;
+  }
+
+  async setCustomerAtCashierState(tableId: number, data: { tableId: number; transactionId?: number; timestamp: string; isExtend: boolean }) {
+    this.customerAtCashierMap.set(tableId, data);
+    await this.redisService.set(`customer_at_cashier:${tableId}`, data, 3600).catch(() => {});
+  }
+
+  async clearCustomerAtCashierState(tableId: number) {
+    this.customerAtCashierMap.delete(tableId);
+    await this.redisService.del(`customer_at_cashier:${tableId}`).catch(() => {});
   }
 
   private getBusinessDayCode(offsetSetting?: string): string {
@@ -223,10 +285,100 @@ export class BilliardService implements OnModuleInit {
     return tables;
   }
 
+  generateTablePin(): string {
+    return Math.floor(1000 + Math.random() * 9000).toString();
+  }
+
+  generatePublicToken(): string {
+    return 'tb_' + crypto.randomBytes(5).toString('hex');
+  }
+
+  generateSessionSecret(): string {
+    return crypto.randomBytes(16).toString('hex');
+  }
+
+  async regenerateTableToken(tableId: number): Promise<Table> {
+    const table = await this.getTableById(tableId);
+    if (!table) throw new NotFoundException('Meja tidak ditemukan.');
+    table.publicToken = this.generatePublicToken();
+    const saved = await this.tableRepository.save(table);
+    await this.clearAllTablesCache();
+    this.billiardGateway.broadcastTableUpdate(saved);
+    this.logger.log(`[Token Meja] Token publik Meja ${table.tableName} berhasil diacak ulang: ${saved.publicToken}`);
+    return saved;
+  }
+
+  async findTableByIdOrToken(idOrToken: string | number): Promise<Table> {
+    const raw = String(idOrToken).trim();
+    let table: Table | null = null;
+
+    // 1. Cari via publicToken terlebih dahulu
+    table = await this.tableRepository.findOne({
+      where: { publicToken: raw, deletedAt: IsNull() },
+      relations: ['categoryRelation'],
+    });
+
+    // 2. Jika tidak ditemukan dan input berupa angka, cek apakah ID valid
+    if (!table && /^\d+$/.test(raw)) {
+      const byId = await this.tableRepository.findOne({
+        where: { id: Number(raw), deletedAt: IsNull() },
+        relations: ['categoryRelation'],
+      });
+      if (byId) {
+        if (!byId.publicToken) {
+          byId.publicToken = this.generatePublicToken();
+          await this.tableRepository.save(byId);
+        }
+        table = byId;
+      }
+    }
+
+    if (!table) {
+      throw new NotFoundException(`Meja tidak ditemukan.`);
+    }
+
+    // Pastikan table selalu memiliki publicToken
+    if (!table.publicToken) {
+      table.publicToken = this.generatePublicToken();
+      table = await this.tableRepository.save(table);
+    }
+
+    return table;
+  }
+
   async onModuleInit() {
     try {
       this.logger.log('MQTT Sync listener initialization...');
       this.clearMacCache();
+
+      // Inisialisasi PIN Meja & Public Token untuk semua meja
+      this.tableRepository.find({
+        where: { deletedAt: IsNull() },
+      }).then(async (tables) => {
+        let updatedCount = 0;
+        for (const t of tables) {
+          let dirty = false;
+          if (!t.publicToken) {
+            t.publicToken = this.generatePublicToken();
+            dirty = true;
+          }
+          if (t.status === TableStatus.AVAILABLE && !t.activationPin) {
+            t.activationPin = this.generateTablePin();
+            dirty = true;
+          }
+          if (dirty) {
+            await this.tableRepository.save(t);
+            updatedCount++;
+          }
+        }
+        if (updatedCount > 0) {
+          this.logger.log(`[Security Init] Berhasil menginisialisasi Public Token & PIN Meja untuk ${updatedCount} meja.`);
+        }
+        // 🛡️ UNIFIED BILLING: Konsolidasi meja-meja aktif yang transaksinya terpecah
+        await this.consolidateActiveTableTransactions();
+      }).catch((err) => {
+        this.logger.error(`[Security Init] Gagal inisialisasi token meja: ${err.message}`);
+      });
 
       // ✅ v7.2: Pre-populate ESP-NOW MAC cache in background to avoid blocking initialization
       this.tableRepository.find({
@@ -782,6 +934,15 @@ export class BilliardService implements OnModuleInit {
       relations: ['categoryRelation'],
       order: { createdAt: 'DESC' },
     });
+
+    // 🛡️ SELF-HEALING: Pastikan semua meja AVAILABLE selalu memiliki activationPin aktif
+    for (const t of tables) {
+      if (t.status === TableStatus.AVAILABLE && !t.activationPin) {
+        t.activationPin = this.generateTablePin();
+        this.tableRepository.update(t.id, { activationPin: t.activationPin }).catch(() => {});
+      }
+    }
+
     const tableIds = tables
       .filter((t) => t.status !== TableStatus.AVAILABLE)
       .map((t) => t.id);
@@ -807,6 +968,20 @@ export class BilliardService implements OnModuleInit {
         const { table: _t, cafeTable: _ct, ...cleanTx } = transaction;
         table.activeTransaction = cleanTx;
         table.grandTotal = Number(transaction.grandTotal || 0);
+
+        const cashierState = this.customerAtCashierMap.get(table.id);
+        const isAtCashier = Boolean(
+          cashierState && (!cashierState.transactionId || cashierState.transactionId === transaction.id)
+        );
+        (table as any).customerAtCashier = isAtCashier;
+        (table as any).customerAtCashierTxId = isAtCashier ? (cashierState?.transactionId || transaction.id) : null;
+        (table as any).customerAtCashierTime = isAtCashier ? cashierState?.timestamp : null;
+        (table as any).customerAtCashierIsExtend = isAtCashier ? Boolean(cashierState?.isExtend) : false;
+      } else {
+        (table as any).customerAtCashier = false;
+        (table as any).customerAtCashierTxId = null;
+        (table as any).customerAtCashierTime = null;
+        (table as any).customerAtCashierIsExtend = false;
       }
       return this.hydrateTable(table);
     });
@@ -864,7 +1039,24 @@ export class BilliardService implements OnModuleInit {
         const { table: _t, cafeTable: _ct, ...cleanTx } = transaction;
         table.activeTransaction = cleanTx as any;
         table.grandTotal = Number(transaction.grandTotal || 0);
+
+        const cashierState = await this.getCustomerAtCashierState(table.id, transaction.id);
+        const isAtCashier = Boolean(cashierState);
+        (table as any).customerAtCashier = isAtCashier;
+        (table as any).customerAtCashierTxId = isAtCashier ? (cashierState?.transactionId || transaction.id) : null;
+        (table as any).customerAtCashierTime = isAtCashier ? cashierState?.timestamp : null;
+        (table as any).customerAtCashierIsExtend = isAtCashier ? Boolean(cashierState?.isExtend) : false;
+      } else {
+        (table as any).customerAtCashier = false;
+        (table as any).customerAtCashierTxId = null;
+        (table as any).customerAtCashierTime = null;
+        (table as any).customerAtCashierIsExtend = false;
       }
+    } else {
+      (table as any).customerAtCashier = false;
+      (table as any).customerAtCashierTxId = null;
+      (table as any).customerAtCashierTime = null;
+      (table as any).customerAtCashierIsExtend = false;
     }
     return table;
   }
@@ -1249,6 +1441,7 @@ export class BilliardService implements OnModuleInit {
     const pkg = this.packageRepository.create(data);
     const saved = await this.packageRepository.save(pkg);
     this.packagesCache = null;
+    this.billiardGateway.server?.emit('packages_updated', { action: 'CREATE', pkg: saved });
     return saved;
   }
 
@@ -1262,6 +1455,7 @@ export class BilliardService implements OnModuleInit {
     Object.assign(pkg, data);
     const updated = await this.packageRepository.save(pkg);
     this.packagesCache = null;
+    this.billiardGateway.server?.emit('packages_updated', { action: 'UPDATE', pkg: updated });
     return updated;
   }
 
@@ -1287,6 +1481,7 @@ export class BilliardService implements OnModuleInit {
     // Hapus paket dari database
     await this.packageRepository.delete(id);
     this.packagesCache = null;
+    this.billiardGateway.server?.emit('packages_updated', { action: 'DELETE', id });
     await this.clearAllTablesCache();
   }
 
@@ -1630,6 +1825,7 @@ export class BilliardService implements OnModuleInit {
     memberId?: number,
     idempotencyKey?: string,
     voucherCode?: string,
+    existingTransactionId?: number,
   ) {
     // ── IDEMPOTENCY: check cache ───────────────────────────────────
     if (idempotencyKey) {
@@ -1666,6 +1862,21 @@ export class BilliardService implements OnModuleInit {
           `Table ${tableId} is NOT AVAILABLE (Status: ${table.status}). Aborting startSession.`,
         );
         return null;
+      }
+
+      // 🛡️ Proteksi Lisensi VOC ML & Pemotongan Kuota Sesi Meja
+      const trialRes = await this.licenseService.consumeTrial();
+      if (!trialRes.allowed) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'TRIAL_EXHAUSTED',
+          message:
+            trialRes.error ||
+            'Kuota sesi sewa meja Anda telah habis. Silakan pilih paket kuota lisensi atau klaim kode voucher untuk melanjutkan.',
+          billing: trialRes.billing || this.licenseService.getBilling(),
+          trialExhausted: true,
+          locked: false,
+        });
       }
 
       // 1 Member 1 Table Locking System
@@ -1768,6 +1979,11 @@ export class BilliardService implements OnModuleInit {
 
       // --- 1. SET TABLE DATA ---
       table.status = TableStatus.IN_USE;
+      (table as any).customerAtCashier = false;
+      (table as any).customerAtCashierTxId = null;
+      (table as any).customerAtCashierTime = null;
+      table.activationPin = null; // Invalidate PIN saat sesi mulai berjalan
+      table.activeSessionSecret = this.generateSessionSecret(); // Kunci sesi aktif untuk HP pemilik
       table.isLightOn = true;
       table.sessionType = type;
       table.startTime = new Date();
@@ -1827,11 +2043,42 @@ export class BilliardService implements OnModuleInit {
       table.activePackagePrice = sessionPrice > 0 ? sessionPrice : null;
 
       // --- 3. CREATE/UPDATE TRANSACTION ---
-      let transaction =
-        await this.transactionService.getActiveTransactionByTable(
-          tableId,
-          true,
-        );
+      let transaction: Transaction | null = null;
+      if (existingTransactionId) {
+        transaction = await this.dataSource.getRepository(Transaction).findOne({
+          where: { id: existingTransactionId },
+        });
+        if (transaction) {
+          this.logger.log(`[startSession] Menggunakan existingTransactionId #${existingTransactionId} (Customer: ${transaction.customerName}, Status: ${transaction.status})`);
+          const secretFromTx =
+            (transaction.billingDetails as any)?.sessionSecret ||
+            (Array.isArray(transaction.paymentDetails)
+              ? transaction.paymentDetails.find((p: any) => p?.sessionSecret)?.sessionSecret
+              : (transaction.paymentDetails as any)?.sessionSecret);
+          if (secretFromTx) {
+            table.activeSessionSecret = secretFromTx;
+          }
+          if (
+            userName === 'Self-Service QRIS' ||
+            transaction.remarks?.includes('[SELF-SERVICE QRIS]') ||
+            (transaction.billingDetails as any)?.selfService ||
+            (Array.isArray(transaction.paymentDetails) && transaction.paymentDetails.some((p: any) => p?.selfService))
+          ) {
+            table.lastSessionData = {
+              ...(table.lastSessionData || {}),
+              isSelfService: true,
+            };
+          }
+        }
+      }
+
+      if (!transaction) {
+        transaction =
+          await this.transactionService.getActiveTransactionByTable(
+            tableId,
+            true,
+          );
+      }
 
       // 🛡️ CRITICAL FIX: Do NOT reuse an old transaction if its billiard session has already ended.
       // We must detach ANY transaction still linked to this table, regardless of table.status!
@@ -1843,7 +2090,7 @@ export class BilliardService implements OnModuleInit {
         }
       });
       for (const st of stuckTransactions) {
-        if (st.id !== transaction?.id) {
+        if (st.id !== transaction?.id && st.id !== existingTransactionId) {
           this.logger.log(`[CRITICAL FIX] Detaching ghost transaction (id: ${st.id}) from Table ${tableId}.`);
           const snapEnd = st.endTime || st.updatedAt || new Date();
           await this.transactionService.updateTransaction(st.id, {
@@ -1854,7 +2101,7 @@ export class BilliardService implements OnModuleInit {
         }
       }
 
-      if (transaction) {
+      if (transaction && !existingTransactionId) {
         this.logger.log(
           `[CRITICAL FIX] Table ${tableId} has an old UNPAID/PARTIAL transaction (id: ${transaction.id}). Detaching it to prevent shadowing the new session.`,
         );
@@ -1928,6 +2175,21 @@ export class BilliardService implements OnModuleInit {
           ...(activeShiftIdForSession ? { shiftId: activeShiftIdForSession } : {}),
         },
       );
+
+      await this.clearCustomerAtCashierState(tableId);
+      const existingDetails = this.extractBillingDetailsArray(transaction.billingDetails);
+      if (existingDetails.length === 0 && sessionPrice > 0) {
+        transaction.billingDetails = [
+          {
+            title: fareName || 'Sewa Meja',
+            duration: table.remainingMinutes || durationMinutes || 0,
+            subtotal: sessionPrice,
+            isExtension: false,
+            logTime: new Date().toISOString(),
+          },
+        ];
+        await this.dataSource.getRepository(Transaction).save(transaction);
+      }
 
 
       // Handle Booking check-in
@@ -2626,6 +2888,8 @@ export class BilliardService implements OnModuleInit {
 
         if (isFullyPaid) {
           table.status = TableStatus.AVAILABLE;
+          table.activationPin = this.generateTablePin();
+          table.activeSessionSecret = null;
           table.sessionType = null;
           table.startTime = null;
           table.endTime = null;
@@ -2644,6 +2908,8 @@ export class BilliardService implements OnModuleInit {
         } else if (finalTrans && finalTrans.status === TransactionStatus.PAID) {
           // Safety: if transaction is PAID but calculation has tiny discrepancy
           table.status = TableStatus.AVAILABLE;
+          table.activationPin = this.generateTablePin();
+          table.activeSessionSecret = null;
           table.sessionType = null;
           table.startTime = null;
           table.endTime = null;
@@ -2654,10 +2920,14 @@ export class BilliardService implements OnModuleInit {
           table.lastSessionData = null;
         } else {
           table.status = TableStatus.WAITING_PAYMENT;
-          if (!table.endTime) {
-            table.endTime = new Date();
-          }
-          if (finalTrans && !finalTrans.endTime) {
+          await this.clearCustomerAtCashierState(tableId);
+          (table as any).customerAtCashier = false;
+          (table as any).customerAtCashierTxId = null;
+          (table as any).customerAtCashierTime = null;
+          (table as any).customerAtCashierIsExtend = false;
+          table.endTime = new Date();
+          table.remainingMinutes = 0;
+          if (finalTrans) {
             await this.transactionService.updateTransaction(finalTrans.id, {
               endTime: table.endTime,
             });
@@ -3491,6 +3761,18 @@ export class BilliardService implements OnModuleInit {
         throw new Error('Can only extend prepaid sessions');
       }
 
+      // 🔒 ANTI-FRAUD GUARD: Meja yang dibuka via QR Self-Service hanya boleh tambah waktu lewat QRIS pelanggan
+      const isSelfServiceExtend = Boolean(
+        (table.lastSessionData as any)?.isSelfService ||
+        (table.activeTransaction as any)?.remarks?.includes('[SELF-SERVICE QRIS]') ||
+        (table.activeTransaction as any)?.billingDetails?.selfService,
+      );
+      if (isSelfServiceExtend && userName !== 'Self-Service QRIS') {
+        throw new BadRequestException(
+          `Meja ${table.tableName} dibuka melalui QR Self-Service Pelanggan. Penambahan waktu wajib dilakukan dari HP pelanggan (bayar langsung via QRIS) untuk mencegah kecurangan.`,
+        );
+      }
+
       if (table.isBooked && !ignoreConflict) {
         const recommendations =
           await this.waitingListService.findAlternativeTable(tableId);
@@ -3623,6 +3905,14 @@ export class BilliardService implements OnModuleInit {
           // Force synchronization of transaction.endTime to match new table.endTime
           // This ensures the invoice header shows the CORRECT final end time.
           transaction.endTime = table.endTime;
+
+          // 🛡️ Reset customer at cashier state on extension
+          if (transaction.billingDetails && typeof transaction.billingDetails === 'object' && !Array.isArray(transaction.billingDetails)) {
+            transaction.billingDetails.customerAtCashier = false;
+            transaction.billingDetails.customerAtCashierTime = null;
+            transaction.billingDetails.customerAtCashierIsExtend = false;
+          }
+
           await this.transactionService.setBilliardTotal(
             transaction.id,
             table.activePackagePrice,
@@ -3733,6 +4023,12 @@ export class BilliardService implements OnModuleInit {
         }
       }
 
+      await this.clearCustomerAtCashierState(tableId);
+      (savedTable as any).customerAtCashier = false;
+      (savedTable as any).customerAtCashierTxId = null;
+      (savedTable as any).customerAtCashierTime = null;
+      (savedTable as any).customerAtCashierIsExtend = false;
+
       await this.attachTransactionData(savedTable);
 
       await this.clearAllTablesCache();
@@ -3742,6 +4038,12 @@ export class BilliardService implements OnModuleInit {
         await this.redisService.setIdempotency(idempotencyKey, res);
       }
       this.billiardGateway.broadcastTableUpdate(savedTable);
+      try {
+        this.billiardGateway.server.emit('customer_served_cashier', {
+          tableId: savedTable.id,
+          tableName: savedTable.tableName,
+        });
+      } catch (e) {}
       return res;
     } finally {
       // Selalu hapus dari mutex, berhasil atau error
@@ -3782,6 +4084,46 @@ export class BilliardService implements OnModuleInit {
       if (toTable.status !== TableStatus.AVAILABLE)
         throw new Error('Target table is not available');
 
+      // 🔒 ANTI-FRAUD GUARD: Meja yang dibuka via QR Self-Service terikat dengan QR fisik di meja
+      const isSelfServiceMove = Boolean(
+        (fromTable.lastSessionData as any)?.isSelfService ||
+        (fromTable.activeTransaction as any)?.remarks?.includes('[SELF-SERVICE QRIS]') ||
+        (fromTable.activeTransaction as any)?.billingDetails?.selfService,
+      );
+      if (isSelfServiceMove) {
+        throw new BadRequestException(
+          `Meja ${fromTable.tableName} dibuka melalui QR Self-Service Pelanggan dan terikat dengan QR meja tersebut sehingga tidak dapat dipindahkan oleh kasir.`,
+        );
+      }
+
+      // 0. Ambil transaksi aktif dari fromTable SEBELUM status fromTable di-reset ke AVAILABLE!
+      // (Jika diambil setelah fromTable.status = AVAILABLE, getActiveTransactionByTable akan mengembalikan null
+      // dan transaksi PAID/Prepaid akan tertinggal di meja asal, lalu meja tujuan justru menampilkan transaksi lama seperti GONI).
+      let transaction =
+        await this.transactionService.getActiveTransactionByTable(
+          fromTableId,
+          true,
+        );
+      if (!transaction) {
+        const sessionStartThreshold = fromTable.startTime
+          ? new Date(new Date(fromTable.startTime).getTime() - 10 * 60 * 1000)
+          : new Date(Date.now() - 12 * 3600 * 1000);
+        transaction = await this.dataSource.getRepository(Transaction).findOne({
+          where: [
+            {
+              tableId: fromTableId,
+              status: In([TransactionStatus.UNPAID, TransactionStatus.PARTIAL]),
+            },
+            {
+              tableId: fromTableId,
+              status: TransactionStatus.PAID,
+              createdAt: MoreThanOrEqual(sessionStartThreshold),
+            },
+          ],
+          order: { id: 'DESC' },
+        });
+      }
+
       // 1. Detach ANY stale UNPAID/PARTIAL transactions on toTableId to prevent collision/shadowing
       const stuckTransactions = await this.dataSource.getRepository(Transaction).find({
         where: {
@@ -3811,6 +4153,8 @@ export class BilliardService implements OnModuleInit {
       toTable.activePackagePrice = fromTable.activePackagePrice;
       toTable.grandTotal = fromTable.grandTotal; // 🛡️ CRITICAL: Transfer grand total
       toTable.lastSessionData = fromTable.lastSessionData; // <--- SINKRONISASI VOUCHER
+      toTable.activeSessionSecret = fromTable.activeSessionSecret;
+      toTable.bookedByName = fromTable.bookedByName;
 
       // 3. Reset Source Table
       fromTable.status = TableStatus.AVAILABLE;
@@ -3824,26 +4168,14 @@ export class BilliardService implements OnModuleInit {
       fromTable.activePackagePrice = null;
       fromTable.grandTotal = 0; // 🛡️ CRITICAL: Reset source grand total
       fromTable.lastSessionData = null; // <--- PEMBERSIHAN
+      fromTable.activeSessionSecret = null;
+      fromTable.bookedByName = null as any;
+      fromTable.activationPin = this.generateTablePin();
 
       const savedFrom = await this.tableRepository.save(fromTable);
       const savedTo = await this.tableRepository.save(toTable);
 
       // 4. Move Transaction to toTableId AFTER toTable is saved as IN_USE
-      let transaction =
-        await this.transactionService.getActiveTransactionByTable(
-          fromTableId,
-          true,
-        );
-      if (!transaction) {
-        // Fallback: search Transaction repository directly
-        transaction = await this.dataSource.getRepository(Transaction).findOne({
-          where: {
-            tableId: fromTableId,
-            status: In([TransactionStatus.UNPAID, TransactionStatus.PARTIAL]),
-          },
-          order: { id: 'DESC' },
-        });
-      }
       if (transaction) {
         transaction.tableId = toTableId;
         await this.transactionService.updateTransaction(transaction.id, {
@@ -3987,6 +4319,8 @@ export class BilliardService implements OnModuleInit {
 
     // Bersihkan SEMUA field sesi agar tidak ada data bocor ke sesi berikutnya
     table.status = TableStatus.AVAILABLE;
+    table.activationPin = this.generateTablePin();
+    table.activeSessionSecret = null;
     table.sessionType = null;
     table.startTime = null;
     table.endTime = null;
@@ -4044,6 +4378,8 @@ export class BilliardService implements OnModuleInit {
     }
 
     this.billiardGateway.broadcastTableUpdate(savedTable);
+    this.billiardGateway.server?.emit('table_released', { tableId: id, status: TableStatus.AVAILABLE });
+    this.billiardGateway.server?.emit('table_closed', { tableId: id, status: TableStatus.AVAILABLE });
 
     if (userName) {
       await this.reportService.logAction(
@@ -4357,6 +4693,1375 @@ export class BilliardService implements OnModuleInit {
     await this.clearAllTablesCache();
     this.logger.log(`[BATCH-IP] Updated ${updated} PS IPs. Failed: ${failed.length}`);
     return { updated, failed };
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  CUSTOMER SELF-SERVICE: TABLE ACTIVATION VIA QRIS
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  /**
+   * Mengambil data meja publik & daftar paket rental yang tersedia untuk customer scan meja
+   */
+  async getSelfServiceTableInfo(idOrToken: string | number, sessionSecret?: string) {
+    const table = await this.findTableByIdOrToken(idOrToken);
+
+    // 🛡️ SELF-HEALING: Pastikan meja AVAILABLE memiliki 4-digit PIN aktif
+    if (table.status === TableStatus.AVAILABLE && !table.activationPin) {
+      table.activationPin = this.generateTablePin();
+      await this.tableRepository.update(table.id, { activationPin: table.activationPin });
+      this.billiardGateway.broadcastTableUpdate({
+        ...table,
+        activationPin: table.activationPin,
+      });
+    }
+
+    const isPlayingOrBilling =
+      table.status === TableStatus.IN_USE ||
+      table.status === TableStatus.WARNING ||
+      table.status === TableStatus.WAITING_PAYMENT;
+    const isSessionOwner =
+      isPlayingOrBilling &&
+      !!sessionSecret &&
+      !!table.activeSessionSecret &&
+      sessionSecret === table.activeSessionSecret;
+
+    const settings = await this.settingsService.getSettings();
+    const currentDayCode = this.getBusinessDayCode(settings?.businessDayOffset);
+
+    // 🔒 DEFENSE-IN-DEPTH: Jika meja sedang dimainkan / billing dan HP ini bukan HP pemegang sesi sah:
+    if (isPlayingOrBilling && !isSessionOwner) {
+      return {
+        table: {
+          id: table.id,
+          publicToken: table.publicToken,
+          tableName: table.tableName,
+          status: 'LOCKED',
+          isAvailable: false,
+          isAuthorizedPlayer: false,
+          requiresPin: false,
+          category: table.categoryRelation?.name || 'REGULAR',
+          floorNumber: table.floorNumber || 1,
+          stationType: table.stationType,
+          sessionType: table.sessionType,
+          startTime: null,
+          endTime: null,
+          remainingMinutes: null,
+          remainingSeconds: 0,
+          elapsedSeconds: 0,
+          customerName: 'Pelanggan Lain',
+          packageName: 'Sedang Dimainkan',
+          activeTransactionId: null,
+        },
+        packages: [],
+        merchant: {
+          name: settings.businessName || 'VOC Billiard',
+          address: settings.address || '',
+          hasQris: !!settings.clientQrisString,
+          ppnPercentage: Number(settings.ppnPercentage || 0),
+          serviceChargePercentage: Number(settings.serviceChargePercentage || 0),
+          roundingKelipatan: Number(settings.roundingKelipatan || 1),
+        },
+      };
+    }
+
+    // Ambil semua paket aktif
+    const allPackages = await this.packageRepository.find({
+      where: { isActive: true },
+      order: { id: 'ASC' },
+    });
+
+    // Filter paket sesuai kategori meja dan hari ini
+    const filteredPackages = allPackages
+      .filter((pkg) => {
+        // Self-Service QRIS hanya untuk paket durasi pasti (bukan open table pasca-bayar)
+        if (pkg.type === PackageType.PLAYTIME) {
+          return false;
+        }
+        // Cek kategori meja jika diset
+        if (table.categoryId && pkg.categoryId && pkg.categoryId !== table.categoryId) {
+          return false;
+        }
+        // Cek hari berlaku (validDays)
+        if (Array.isArray(pkg.validDays) && pkg.validDays.length > 0) {
+          if (!pkg.validDays.includes(currentDayCode)) {
+            return false;
+          }
+        }
+        return true;
+      })
+      .map((pkg) => {
+        const activeRate = this.transactionService.calculateCurrentPackagePrice(pkg, currentDayCode);
+        const regularPrice = Number(activeRate || pkg.price || 0);
+        const qrisPrice = pkg.qrisPrice !== null && pkg.qrisPrice !== undefined ? Number(pkg.qrisPrice) : null;
+        const displayPrice = qrisPrice && qrisPrice > 0 ? qrisPrice : regularPrice;
+
+        return {
+          id: pkg.id,
+          name: pkg.name,
+          type: pkg.type,
+          durationMinutes: pkg.durationMinutes || 60,
+          regularPrice,
+          qrisPrice,
+          displayPrice,
+          hasQrisDiscount: qrisPrice !== null && qrisPrice > 0 && qrisPrice < regularPrice,
+          validDays: pkg.validDays,
+        };
+      });
+
+    const activeTransaction = await this.dataSource.getRepository(Transaction).findOne({
+      where: {
+        tableId: table.id,
+        status: In([TransactionStatus.UNPAID, TransactionStatus.PARTIAL, TransactionStatus.PAID]),
+      },
+      order: { createdAt: 'DESC' },
+    });
+
+    const now = new Date();
+    const isPrepaid = table.sessionType === 'prepaid';
+    let remainingSeconds = 0;
+    let elapsedSeconds = 0;
+
+    if (table.startTime) {
+      elapsedSeconds = Math.max(0, Math.floor((now.getTime() - new Date(table.startTime).getTime()) / 1000));
+    }
+    if (isPrepaid && table.endTime) {
+      remainingSeconds = Math.max(0, Math.floor((new Date(table.endTime).getTime() - now.getTime()) / 1000));
+    }
+
+    const unpaidAmount = activeTransaction
+      ? Math.max(
+          0,
+          Math.round(
+            Number(activeTransaction.grandTotal || 0) -
+              Number(activeTransaction.paidAmount || 0),
+          ),
+        )
+      : 0;
+
+    const isSessionEnded =
+      table.status === TableStatus.WAITING_PAYMENT ||
+      (isPrepaid &&
+        table.status !== TableStatus.AVAILABLE &&
+        remainingSeconds <= 0);
+
+    const hasUnpaidBill = unpaidAmount > 0;
+    const cashierState = activeTransaction
+      ? await this.getCustomerAtCashierState(table.id, activeTransaction.id)
+      : null;
+
+    return {
+      table: {
+        id: table.id,
+        publicToken: table.publicToken,
+        tableName: table.tableName,
+        status: table.status,
+        isAvailable: table.status === TableStatus.AVAILABLE,
+        isAuthorizedPlayer: true,
+        requiresPin: !!table.activationPin,
+        category: table.categoryRelation?.name || 'REGULAR',
+        floorNumber: table.floorNumber || 1,
+        stationType: table.stationType,
+        sessionType: table.sessionType,
+        startTime: table.startTime,
+        endTime: table.endTime,
+        remainingMinutes: table.remainingMinutes,
+        remainingSeconds,
+        elapsedSeconds,
+        isSessionEnded,
+        hasUnpaidBill,
+        unpaidAmount,
+        grandTotal: activeTransaction ? Number(activeTransaction.grandTotal || 0) : 0,
+        paidAmount: activeTransaction ? Number(activeTransaction.paidAmount || 0) : 0,
+        customerAtCashier: Boolean(cashierState),
+        customerAtCashierTxId: cashierState?.transactionId || null,
+        customerAtCashierTime: cashierState?.timestamp || null,
+        customerAtCashierIsExtend: Boolean(cashierState?.isExtend),
+        billSummary: activeTransaction
+          ? {
+              transactionId: activeTransaction.id,
+              invoiceNumber: activeTransaction.invoiceNumber,
+              billiardTotal: Number(activeTransaction.billiardTotal || 0),
+              cafeTotal: Number(activeTransaction.cafeTotal || 0),
+              vatAmount: Number(activeTransaction.vatAmount || 0),
+              serviceChargeAmount: Number(
+                activeTransaction.serviceChargeAmount || 0,
+              ),
+              roundingAmount: Number(activeTransaction.roundingAmount || 0),
+              grandTotal: Number(activeTransaction.grandTotal || 0),
+              paidAmount: Number(activeTransaction.paidAmount || 0),
+              unpaidAmount,
+            }
+          : null,
+        customerName: activeTransaction?.customerName || table.bookedByName || 'Tamu',
+        packageName: (() => {
+          const baseName = activeTransaction?.fareName || activeTransaction?.billiardPackage?.name || (isPrepaid ? 'Paket Bermain' : 'Open Table');
+          if (Array.isArray(activeTransaction?.billingDetails) && activeTransaction.billingDetails.length > 1) {
+            const extSegments = activeTransaction.billingDetails.filter((b: any) => b.isExtension || b.title?.toLowerCase().includes('extend'));
+            if (extSegments.length > 0) {
+              const totalExtMins = extSegments.reduce((sum: number, b: any) => sum + Number(b.duration || 0), 0);
+              return `${baseName} (+${totalExtMins}m)`;
+            }
+          }
+          return baseName;
+        })(),
+        activeTransactionId: activeTransaction?.id || null,
+        sessionSecret: isSessionOwner ? table.activeSessionSecret : undefined,
+      },
+      packages: filteredPackages,
+      merchant: {
+        name: settings.businessName || 'VOC Billiard',
+        address: settings.address || '',
+        hasQris: !!settings.clientQrisString,
+        ppnPercentage: Number(settings.ppnPercentage || 0),
+        serviceChargePercentage: Number(settings.serviceChargePercentage || 0),
+        roundingKelipatan: Number(settings.roundingKelipatan || 1),
+      },
+      systemStatus: (() => {
+        const licenseCheck = this.licenseService.canStartSession();
+        return {
+          canRent: licenseCheck.allowed,
+          reason: licenseCheck.allowed ? null : licenseCheck.error,
+          isQuotaExhausted: !!licenseCheck.isQuotaExhausted,
+          isLicenseExpired: !!licenseCheck.isLicenseExpired,
+        };
+      })(),
+    };
+  }
+
+  /**
+   * Membuat order self-service untuk meja:
+   * - Menghasilkan string QRIS dinamis lengkap dengan tag nominal 54 dan CRC16
+   * - Menghasilkan QR Code Image Data URL untuk discan di HP customer
+   * - Membuat record Transaksi UNPAID siap verifikasi otomatis webhook
+   */
+  async createSelfServiceOrder(
+    idOrToken: string | number,
+    dto: { customerName: string; packageId: number; durationMinutes?: number; pin?: string },
+  ) {
+    const customerName = dto.customerName?.trim();
+    if (!customerName) {
+      throw new BadRequestException('Silakan masukkan nama Anda untuk memulai.');
+    }
+
+    const table = await this.findTableByIdOrToken(idOrToken);
+
+    if (table.status !== TableStatus.AVAILABLE) {
+      throw new BadRequestException(
+        `Meja ${table.tableName} sedang tidak tersedia (status: ${table.status}). Harap pilih meja yang tersedia atau hubungi kasir.`,
+      );
+    }
+
+    // 🛡️ Proteksi Kuota Sesi & Lisensi Sistem (Cegah customer bayar saat kuota 0 atau lisensi habis)
+    const licenseCheck = this.licenseService.canStartSession();
+    if (!licenseCheck.allowed) {
+      // Broadcast alert ke layar kasir agar kasir langsung tahu ada tamu di meja yang terhalang kuota
+      try {
+        this.billiardGateway.broadcastCustomerLicenseBlocked({
+          tableId: table.id,
+          tableName: table.tableName,
+          customerName,
+          reason: licenseCheck.isQuotaExhausted ? 'QUOTA_EXHAUSTED' : 'LICENSE_EXPIRED',
+          message: licenseCheck.error,
+        });
+      } catch {}
+
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: licenseCheck.isQuotaExhausted ? 'TRIAL_EXHAUSTED' : 'LICENSE_EXPIRED',
+        message: licenseCheck.error,
+        isQuotaExhausted: !!licenseCheck.isQuotaExhausted,
+        isLicenseExpired: !!licenseCheck.isLicenseExpired,
+        billing: licenseCheck.billing || this.licenseService.getBilling(),
+      });
+    }
+
+    // 🛡️ VALIDASI PIN AKTIVASI MEJA (ANTI-AKTIVASI DARI LUAR AREA)
+    if (table.activationPin) {
+      const incomingPin = dto.pin ? String(dto.pin).trim() : '';
+      if (!incomingPin || incomingPin !== String(table.activationPin).trim()) {
+        throw new BadRequestException(
+          'PIN Meja salah atau sudah kedaluwarsa! Pastikan Anda berada di meja atau tanyakan PIN meja saat ini kepada kasir.',
+        );
+      }
+    }
+
+    const pkg = await this.packageRepository.findOne({
+      where: { id: dto.packageId, isActive: true },
+    });
+    if (!pkg) {
+      throw new BadRequestException('Paket yang dipilih tidak ditemukan atau sudah tidak aktif.');
+    }
+
+    const settings = await this.settingsService.getSettings();
+    const currentDayCode = this.getBusinessDayCode(settings?.businessDayOffset);
+    this.assertPackageUsableToday(pkg, currentDayCode);
+
+    if (!settings.clientQrisString) {
+      throw new BadRequestException(
+        'QRIS Toko belum disetel oleh admin kasir. Silakan bayar secara tunai di kasir.',
+      );
+    }
+
+    let durationMinutes = pkg.durationMinutes || 60;
+    if (pkg.type === PackageType.HOURLY && dto.durationMinutes && dto.durationMinutes > 0) {
+      durationMinutes = dto.durationMinutes;
+    }
+
+    // Tentukan harga dasar (prioritaskan qrisPrice jika disetel dan > 0)
+    let basePrice = 0;
+    if (pkg.qrisPrice !== null && pkg.qrisPrice !== undefined && Number(pkg.qrisPrice) > 0) {
+      basePrice =
+        pkg.type === PackageType.FIXED
+          ? Number(pkg.qrisPrice)
+          : (durationMinutes / 60) * Number(pkg.qrisPrice);
+    } else {
+      const activeRate = this.transactionService.calculateCurrentPackagePrice(pkg, currentDayCode);
+      basePrice =
+        pkg.type === PackageType.FIXED
+          ? Number(activeRate)
+          : (durationMinutes / 60) * Number(activeRate);
+    }
+    basePrice = Math.round(basePrice);
+
+    // 🧾 Terapkan Service Charge + PPN + pembulatan (rumus sama dengan pembayaran di kasir)
+    const charges = await this.transactionService.computeSelfServiceCharges(basePrice);
+    const chargedTotal = charges.total;
+
+    // Dapatkan kode unik 1..499 agar nominal tidak bentrok dengan transaksi pending lainnya
+    const existingUnpaid = await this.dataSource.getRepository(Transaction).find({
+      where: { status: TransactionStatus.UNPAID },
+      select: ['grandTotal'],
+    });
+    const takenAmounts = new Set(
+      existingUnpaid.map((t) => Math.round(Number(t.grandTotal))),
+    );
+
+    let uniqueCode = Math.floor(Math.random() * 300) + 1;
+    let finalAmount = chargedTotal + uniqueCode;
+    let tries = 0;
+    while (takenAmounts.has(finalAmount) && tries < 50) {
+      uniqueCode = Math.floor(Math.random() * 499) + 1;
+      finalAmount = chargedTotal + uniqueCode;
+      tries++;
+    }
+
+    // Generate Dynamic QRIS EMVCo
+    const dynamicQris = QrisUtil.generateDynamicQris(
+      settings.clientQrisString,
+      finalAmount,
+    );
+    const qrCodeDataUrl = await QRCode.toDataURL(dynamicQris, {
+      margin: 1,
+      width: 360,
+      color: { dark: '#000000', light: '#ffffff' },
+    });
+
+    // Buat transaksi pending (UNPAID)
+    const newTx = await this.transactionService.createTransaction(
+      table.id,
+      1, // Admin/System
+      undefined,
+      pkg.id,
+      pkg.name,
+    );
+
+    newTx.customerName = customerName;
+    newTx.fareName = pkg.name;
+    newTx.grandTotal = finalAmount; // Nominal QRIS persis (sudah termasuk SC, PPN, pembulatan & kode unik)
+    newTx.billiardTotal = basePrice; // Harga sewa sebelum pajak (sama seperti transaksi kasir)
+    newTx.serviceChargeAmount = charges.serviceCharge;
+    newTx.vatAmount = charges.vat;
+    newTx.roundingAmount = charges.rounding;
+    const sessionSecret = this.generateSessionSecret();
+    const selfServiceMeta = {
+      selfService: true,
+      sessionSecret,
+      tableId: table.id,
+      tableName: table.tableName,
+      packageId: pkg.id,
+      packageName: pkg.name,
+      durationMinutes,
+      requestedCustomerName: customerName,
+      basePrice,
+      charges,
+      uniqueCode,
+      dynamicQris,
+      createdAt: new Date().toISOString(),
+    };
+    newTx.billingDetails = [
+      {
+        title: pkg.name,
+        duration: durationMinutes,
+        subtotal: basePrice,
+        isExtension: false,
+        logTime: new Date().toISOString(),
+      },
+    ];
+    newTx.paymentDetails = [selfServiceMeta];
+    newTx.remarks = `[SELF-SERVICE QRIS] Meja ${table.tableName} - ${customerName} (${pkg.name})`;
+
+    await this.dataSource.getRepository(Transaction).save(newTx);
+
+    this.logger.log(
+      `[Self-Service Order] Order created: TX #${newTx.invoiceNumber} | Meja: ${table.tableName} | Tamu: ${customerName} | Total: Rp ${finalAmount.toLocaleString('id-ID')} (Unik: +${uniqueCode})`,
+    );
+
+    return {
+      success: true,
+      sessionSecret,
+      transactionId: newTx.id,
+      invoiceNumber: newTx.invoiceNumber,
+      tableId: table.id,
+      tableName: table.tableName,
+      customerName,
+      packageId: pkg.id,
+      packageName: pkg.name,
+      durationMinutes,
+      basePrice,
+      charges,
+      uniqueCode,
+      amount: finalAmount,
+      qrisString: dynamicQris,
+      qrCodeDataUrl,
+    };
+  }
+
+  /**
+   * Cek status pembayaran order self-service
+   */
+  async getSelfServiceOrderStatus(transactionId: number) {
+    const tx = await this.dataSource.getRepository(Transaction).findOne({
+      where: { id: transactionId },
+      relations: ['table'],
+    });
+    if (!tx) {
+      throw new NotFoundException(`Order #${transactionId} tidak ditemukan.`);
+    }
+
+    // 🛡️ UNIFIED BILLING: Jika masih ada pending order F&B atau extend yang belum lunas, isPaid = false
+    const hasPendingCafe = !!tx.billingDetails?.pendingSelfServiceCafe;
+    const hasPendingExtend = !!tx.billingDetails?.pendingSelfServiceExtend;
+    const isPaid =
+      !hasPendingCafe &&
+      !hasPendingExtend &&
+      (tx.status === TransactionStatus.PAID || Number(tx.paidAmount || 0) > 0);
+
+    return {
+      transactionId: tx.id,
+      invoiceNumber: tx.invoiceNumber,
+      status: tx.status,
+      isPaid,
+      paidAmount: Number(tx.paidAmount || 0),
+      tableId: tx.tableId,
+      publicToken: tx.table?.publicToken,
+      tableName: tx.table?.tableName,
+      customerName: tx.customerName,
+      sessionSecret: tx.table?.activeSessionSecret,
+    };
+  }
+
+  /**
+   * 🧾 Riwayat pesanan & bukti pembayaran milik pemegang sesi meja yang sedang aktif.
+   * Hanya bisa diakses HP yang memegang sessionSecret sah, dan hanya transaksi sesi berjalan.
+   */
+  async getSelfServiceMyOrders(idOrToken: string | number, sessionSecret?: string) {
+    const table = await this.findTableByIdOrToken(idOrToken);
+
+    const isActive =
+      table.status === TableStatus.IN_USE ||
+      table.status === TableStatus.WARNING ||
+      table.status === TableStatus.WAITING_PAYMENT;
+    if (
+      !isActive ||
+      !table.startTime ||
+      !sessionSecret ||
+      !table.activeSessionSecret ||
+      sessionSecret !== table.activeSessionSecret
+    ) {
+      throw new ForbiddenException('Akses riwayat pesanan hanya untuk pemain meja yang sedang aktif.');
+    }
+
+    const sessionStartThreshold = new Date(new Date(table.startTime).getTime() - 120000);
+    const txs = await this.dataSource.getRepository(Transaction).find({
+      where: {
+        tableId: table.id,
+        createdAt: MoreThanOrEqual(sessionStartThreshold),
+        status: Not(TransactionStatus.CANCELLED),
+      },
+      relations: ['orderItems', 'orderItems.menuItem', 'payments'],
+      order: { createdAt: 'ASC' },
+    });
+
+    const settings = await this.settingsService.getSettings();
+
+    const orders = txs.map((tx) => {
+      const items = (tx.orderItems || [])
+        .filter((oi) => !['CANCELLED', 'CANCEL_REQUESTED'].includes(String(oi.status)))
+        .map((oi) => ({
+          id: oi.id,
+          name: oi.customName || oi.menuItem?.name || 'Menu',
+          quantity: Number(oi.quantity || 0),
+          price: Number(oi.priceAtOrder || 0),
+          subtotal: Number(oi.priceAtOrder || 0) * Number(oi.quantity || 0) - Number(oi.discountAmount || 0),
+          note: oi.note || null,
+          status: oi.status,
+        }));
+
+      const payments = (tx.payments || [])
+        .filter((p) => Number(p.totalPaid || 0) > 0)
+        .map((p) => {
+          let methodLabel = p.paymentMethod;
+          if (Number(p.billiardPortion || 0) > 0 && Number(p.itemsSubtotal || 0) === 0) {
+            methodLabel = `${p.paymentMethod} (Sewa / Extend)`;
+          } else if (Number(p.itemsSubtotal || 0) > 0 && Number(p.billiardPortion || 0) === 0) {
+            methodLabel = `${p.paymentMethod} (F&B)`;
+          }
+          return {
+            id: p.id,
+            method: methodLabel,
+            rawMethod: p.paymentMethod,
+            amount: Number(p.totalPaid || 0),
+            paidAt: p.createdAt,
+          };
+        });
+
+      let rentalSegments: { name: string; amount: number; duration?: number; isExtension?: boolean }[] = [];
+      const billingArray = this.extractBillingDetailsArray(tx.billingDetails);
+      if (billingArray.length > 0) {
+        rentalSegments = billingArray
+          .filter((b: any) => typeof b === 'object' && b !== null && (b.title || b.name))
+          .map((b: any) => ({
+            name: b.title || b.name || tx.fareName || 'Sewa Meja',
+            amount: Number(b.subtotal || b.amount || 0),
+            duration: Number(b.duration || 0),
+            isExtension: Boolean(
+              b.isExtension ||
+              b.title?.toLowerCase().includes('extend') ||
+              b.title?.toLowerCase().includes('tambahan') ||
+              b.name?.toLowerCase().includes('extend') ||
+              b.name?.toLowerCase().includes('tambahan')
+            ),
+          }));
+      }
+      if (rentalSegments.length === 0 && Number(tx.billiardTotal || 0) > 0) {
+        rentalSegments = [{
+          name: tx.fareName || 'Sewa Meja',
+          amount: Number(tx.billiardTotal || 0),
+          duration: 0,
+          isExtension: false,
+        }];
+      }
+
+      return {
+        transactionId: tx.id,
+        invoiceNumber: tx.invoiceNumber,
+        customerName: tx.customerName || 'Tamu',
+        status: tx.status,
+        createdAt: tx.createdAt,
+        rental: rentalSegments[0] || (Number(tx.billiardTotal || 0) > 0
+          ? { name: tx.fareName || 'Sewa Meja', amount: Number(tx.billiardTotal || 0) }
+          : null),
+        rentals: rentalSegments,
+        items,
+        cafeTotal: Number(tx.cafeTotal || 0),
+        discountAmount: Number(tx.discountAmount || 0) + Number(tx.voucherDiscountAmount || 0),
+        vatAmount: Number(tx.vatAmount || 0),
+        serviceChargeAmount: Number(tx.serviceChargeAmount || 0),
+        roundingAmount: Number(tx.roundingAmount || 0),
+        grandTotal: Number(tx.grandTotal || 0),
+        paidAmount: Number(tx.paidAmount || 0),
+        payments,
+      };
+    });
+
+    return {
+      table: { id: table.id, tableName: table.tableName },
+      merchant: {
+        name: settings.businessName || 'VOC Billiard',
+        address: settings.address || '',
+      },
+      orders,
+      summary: {
+        grandTotal: orders.reduce((s, o) => s + o.grandTotal, 0),
+        paidAmount: orders.reduce((s, o) => s + o.paidAmount, 0),
+      },
+    };
+  }
+
+  /**
+   * Membuka kunci sesi meja jika browser/HP customer kehilangan sessionSecret (misal reload / beda browser)
+   * dengan memvalidasi nama pemesan atau PIN aktivasi meja
+   */
+  async claimSession(idOrToken: string | number, identifier: string) {
+    const table = await this.findTableByIdOrToken(idOrToken);
+    const input = identifier?.trim().toLowerCase();
+
+    if (!input) {
+      throw new BadRequestException('Masukkan Nama Pemain yang Anda gunakan saat memesan.');
+    }
+
+    const activeTransaction = await this.dataSource.getRepository(Transaction).findOne({
+      where: {
+        tableId: table.id,
+        status: In([TransactionStatus.UNPAID, TransactionStatus.PARTIAL, TransactionStatus.PAID]),
+      },
+      order: { createdAt: 'DESC' },
+    });
+
+    const bookedName = (table.bookedByName || '').trim().toLowerCase();
+    const transName = (activeTransaction?.customerName || '').trim().toLowerCase();
+    const pinMatch = table.activationPin && String(table.activationPin).trim() === input;
+
+    const isMatched = (transName && transName === input) || 
+                      (bookedName && bookedName === input) || 
+                      (transName && transName.includes(input)) ||
+                      pinMatch;
+
+    if (isMatched) {
+      if (!table.activeSessionSecret) {
+        table.activeSessionSecret = this.generateSessionSecret();
+        await this.tableRepository.save(table);
+      }
+      return {
+        success: true,
+        sessionSecret: table.activeSessionSecret,
+        customerName: activeTransaction?.customerName || table.bookedByName,
+        tableName: table.tableName,
+        tableId: table.id,
+        publicToken: table.publicToken,
+      };
+    }
+
+    throw new ForbiddenException('Nama pemain tidak cocok dengan sesi meja yang sedang aktif.');
+  }
+
+  /**
+   * Menghasilkan QR Code Meja untuk dicetak dan ditempel di meja billiard
+   */
+  async getTableQrCode(tableId: number, reqBaseUrl?: string) {
+    const table = await this.tableRepository.findOne({
+      where: { id: tableId, deletedAt: IsNull() },
+    });
+    if (!table) {
+      throw new NotFoundException(`Meja dengan ID #${tableId} tidak ditemukan.`);
+    }
+
+    if (!table.publicToken) {
+      table.publicToken = this.generatePublicToken();
+      await this.tableRepository.save(table);
+    }
+
+    const baseUrl = reqBaseUrl ? reqBaseUrl.replace(/\/+$/, '') : 'http://localhost:3000';
+    const playUrl = `${baseUrl}/play/${table.publicToken}`;
+
+    const qrDataUrl = await QRCode.toDataURL(playUrl, {
+      margin: 1,
+      width: 400,
+      color: { dark: '#000000', light: '#ffffff' },
+    });
+
+    return {
+      tableId: table.id,
+      tableName: table.tableName,
+      publicToken: table.publicToken,
+      url: playUrl,
+      qrCodeDataUrl: qrDataUrl,
+    };
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  CUSTOMER SELF-SERVICE: CAFE (F&B) ORDERING VIA QRIS
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  /**
+   * Mengambil daftar menu F&B aktif untuk dipesan oleh customer di meja
+   */
+  async getSelfServiceMenu() {
+    const rawItems = await this.cafeService.getAllMenuItems(false);
+    const validItems = rawItems.filter((i) => !i.isSubRecipe);
+
+    const categoriesMap = new Map<string, any[]>();
+    const items = validItems.map((item) => {
+      const price = Number(item.isDiscountActive && item.discountPrice ? item.discountPrice : item.price);
+      const categoryName = item.category?.name || 'General';
+      const formatted = {
+        id: item.id,
+        name: item.name,
+        category: categoryName,
+        categoryId: item.categoryId,
+        price,
+        originalPrice: Number(item.price),
+        hasDiscount: !!(item.isDiscountActive && item.discountPrice && Number(item.discountPrice) < Number(item.price)),
+        description: item.description || '',
+        imageUrl: item.imageUrl || null,
+        department: item.department || item.category?.productionTarget || 'KITCHEN',
+        isAvailable: item.stockQuantity === null || item.stockQuantity === undefined || Number(item.stockQuantity) > 0,
+      };
+
+      if (!categoriesMap.has(categoryName)) {
+        categoriesMap.set(categoryName, []);
+      }
+      categoriesMap.get(categoryName)!.push(formatted);
+
+      return formatted;
+    });
+
+    const categories = Array.from(categoriesMap.entries()).map(([name, catItems]) => ({
+      name,
+      count: catItems.length,
+    }));
+
+    return {
+      items,
+      categories,
+    };
+  }
+
+  /**
+   * Membuat order pemesanan makanan / minuman (F&B) via QRIS langsung dari meja customer
+   */
+  async createSelfServiceCafeOrder(
+    idOrToken: string | number,
+    dto: { customerName?: string; items: { id: number; quantity: number; note?: string }[]; sessionSecret?: string },
+  ) {
+    if (!dto.items || !Array.isArray(dto.items) || dto.items.length === 0) {
+      throw new BadRequestException('Pilih setidaknya 1 menu makanan atau minuman.');
+    }
+
+    const table = await this.findTableByIdOrToken(idOrToken);
+
+    // 🔒 Proteksi: Jika meja sedang dimainkan, hanya pemegang sesi sah yang dapat memesan F&B
+    if (table.status !== TableStatus.AVAILABLE && table.activeSessionSecret) {
+      if (dto.sessionSecret !== table.activeSessionSecret) {
+        throw new ForbiddenException('Akses ditolak. Hanya pemain yang memegang meja ini yang dapat memesan F&B.');
+      }
+    }
+
+    // Ambil detail menu dari database
+    const rawItems = await this.cafeService.getAllMenuItems(false);
+    const itemMap = new Map(rawItems.map((i) => [i.id, i]));
+
+    let totalBase = 0;
+    const validatedItems: { id: number; name: string; quantity: number; price: number; subtotal: number; note?: string }[] = [];
+
+    for (const entry of dto.items) {
+      const qty = Math.max(1, Math.round(Number(entry.quantity) || 1));
+      const menuItem = itemMap.get(entry.id);
+      if (!menuItem) {
+        throw new BadRequestException(`Menu dengan ID #${entry.id} tidak ditemukan atau sedang tidak aktif.`);
+      }
+
+      // Cek stok jika tipe Store
+      if (menuItem.category?.name?.toUpperCase() === 'STORE' && menuItem.stockQuantity !== null && menuItem.stockQuantity !== undefined) {
+        if (Number(menuItem.stockQuantity) < qty) {
+          throw new BadRequestException(`Stok "${menuItem.name}" tidak mencukupi (sisa ${Number(menuItem.stockQuantity)} pcs).`);
+        }
+      }
+
+      const itemPrice = Number(menuItem.isDiscountActive && menuItem.discountPrice ? menuItem.discountPrice : menuItem.price);
+      const subtotal = Math.round(itemPrice * qty);
+      totalBase += subtotal;
+
+      validatedItems.push({
+        id: menuItem.id,
+        name: menuItem.name,
+        quantity: qty,
+        price: itemPrice,
+        subtotal,
+        note: entry.note?.trim() || undefined,
+      });
+    }
+
+    if (totalBase <= 0) {
+      throw new BadRequestException('Total pesanan tidak valid.');
+    }
+
+    const settings = await this.settingsService.getSettings();
+    if (!settings.clientQrisString) {
+      throw new BadRequestException('QRIS Toko belum disetel oleh admin kasir. Silakan pesan langsung ke waiter/kasir.');
+    }
+
+    // 🧾 Terapkan Service Charge + PPN + pembulatan (rumus sama dengan pembayaran di kasir)
+    const charges = await this.transactionService.computeSelfServiceCharges(totalBase);
+
+    // Dapatkan kode unik 1..499 agar nominal transaksi unik
+    const existingUnpaid = await this.dataSource.getRepository(Transaction).find({
+      where: { status: TransactionStatus.UNPAID },
+      select: ['grandTotal'],
+    });
+    const takenAmounts = new Set(existingUnpaid.map((t) => Math.round(Number(t.grandTotal))));
+
+    let uniqueCode = Math.floor(Math.random() * 300) + 1;
+    let finalAmount = charges.total + uniqueCode;
+    let tries = 0;
+    while (takenAmounts.has(finalAmount) && tries < 50) {
+      uniqueCode = Math.floor(Math.random() * 499) + 1;
+      finalAmount = charges.total + uniqueCode;
+      tries++;
+    }
+
+    // Generate Dynamic QRIS EMVCo
+    const dynamicQris = QrisUtil.generateDynamicQris(settings.clientQrisString, finalAmount);
+    const qrCodeDataUrl = await QRCode.toDataURL(dynamicQris, {
+      margin: 1,
+      width: 360,
+      color: { dark: '#000000', light: '#ffffff' },
+    });
+
+    const customerName = dto.customerName?.trim() || table.bookedByName || 'Customer Meja ' + table.tableName;
+
+    // 🛡️ UNIFIED BILLING: Jika meja sedang aktif bermain, satukan pesanan F&B ke transaksi aktif meja!
+    let targetTx: Transaction | null = null;
+    if (table.status !== TableStatus.AVAILABLE) {
+      targetTx = await this.transactionService.getActiveTransactionByTable(table.id, true);
+    }
+
+    const selfServiceCafeMeta = {
+      selfServiceCafe: true,
+      tableId: table.id,
+      tableName: table.tableName,
+      customerName,
+      items: validatedItems,
+      basePrice: totalBase,
+      charges,
+      uniqueCode,
+      amount: finalAmount,
+      dynamicQris,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (targetTx) {
+      // Satukan ke transaksi aktif meja yang sedang berjalan
+      targetTx.billingDetails = {
+        ...(targetTx.billingDetails || {}),
+        pendingSelfServiceCafe: selfServiceCafeMeta,
+      };
+      await this.dataSource.getRepository(Transaction).save(targetTx);
+
+      this.logger.log(
+        `[Self-Service Cafe Order] Unified to active TX #${targetTx.invoiceNumber} | Meja: ${table.tableName} | Tamu: ${customerName} | Total: Rp ${finalAmount.toLocaleString('id-ID')} (Unik: +${uniqueCode})`,
+      );
+
+      return {
+        success: true,
+        transactionId: targetTx.id,
+        invoiceNumber: targetTx.invoiceNumber,
+        tableId: table.id,
+        tableName: table.tableName,
+        customerName,
+        items: validatedItems,
+        itemCount: validatedItems.reduce((acc, i) => acc + i.quantity, 0),
+        basePrice: totalBase,
+        charges,
+        uniqueCode,
+        amount: finalAmount,
+        qrisString: dynamicQris,
+        qrCodeDataUrl,
+      };
+    }
+
+    // Fallback jika meja belum dimainkan (pure Cafe)
+    const newTx = await this.transactionService.createTransaction(
+      table.id,
+      1, // Admin / system
+      undefined,
+      undefined,
+      'Pesanan F&B Self-Service',
+    );
+
+    newTx.type = TransactionType.CAFE;
+    newTx.customerName = customerName;
+    newTx.grandTotal = finalAmount;
+    newTx.cafeTotal = totalBase;
+    newTx.serviceChargeAmount = charges.serviceCharge;
+    newTx.vatAmount = charges.vat;
+    newTx.roundingAmount = charges.rounding;
+    newTx.billingDetails = selfServiceCafeMeta;
+    newTx.paymentDetails = [selfServiceCafeMeta];
+    newTx.remarks = `[SELF-SERVICE CAFE] Meja ${table.tableName} - ${customerName} (${validatedItems.length} menu)`;
+
+    await this.dataSource.getRepository(Transaction).save(newTx);
+
+    this.logger.log(
+      `[Self-Service Cafe Order] Order created: TX #${newTx.invoiceNumber} | Meja: ${table.tableName} | Tamu: ${customerName} | Total: Rp ${finalAmount.toLocaleString('id-ID')} (Unik: +${uniqueCode})`,
+    );
+
+    return {
+      success: true,
+      transactionId: newTx.id,
+      invoiceNumber: newTx.invoiceNumber,
+      tableId: table.id,
+      tableName: table.tableName,
+      customerName,
+      items: validatedItems,
+      itemCount: validatedItems.reduce((acc, i) => acc + i.quantity, 0),
+      basePrice: totalBase,
+      charges,
+      uniqueCode,
+      amount: finalAmount,
+      qrisString: dynamicQris,
+      qrCodeDataUrl,
+    };
+  }
+
+  /**
+   * Membuat order penambahan waktu bermain (Extend Session) via QRIS langsung dari HP customer
+   */
+  async createSelfServiceExtendOrder(
+    idOrToken: string | number,
+    dto: { packageId?: number; durationMinutes?: number; sessionSecret?: string },
+  ) {
+    const table = await this.findTableByIdOrToken(idOrToken);
+
+    if (
+      ![
+        TableStatus.IN_USE,
+        TableStatus.WARNING,
+        TableStatus.WAITING_PAYMENT,
+      ].includes(table.status)
+    ) {
+      throw new BadRequestException(
+        `Meja ${table.tableName} sedang tidak aktif bermain (status: ${table.status}).`,
+      );
+    }
+
+    // 🔒 Proteksi: Validasi sessionSecret untuk penambahan waktu bermain
+    if (table.activeSessionSecret && dto.sessionSecret !== table.activeSessionSecret) {
+      throw new ForbiddenException('Akses ditolak. Hanya pemain yang memegang meja ini yang dapat menambah waktu.');
+    }
+
+    const settings = await this.settingsService.getSettings();
+    if (!settings.clientQrisString) {
+      throw new BadRequestException(
+        'QRIS Toko belum disetel oleh admin kasir. Silakan bayar perpanjangan di kasir.',
+      );
+    }
+
+    const currentDayCode = this.getBusinessDayCode(settings?.businessDayOffset);
+    let durationMinutes = dto.durationMinutes || 60;
+    let basePrice = 0;
+    let packageName = `${durationMinutes} Menit`;
+
+    if (dto.packageId) {
+      const pkg = await this.packageRepository.findOne({
+        where: { id: dto.packageId, isActive: true },
+      });
+      if (!pkg) {
+        throw new BadRequestException('Paket perpanjangan tidak ditemukan atau sudah tidak aktif.');
+      }
+      this.assertPackageUsableToday(pkg, currentDayCode);
+      packageName = pkg.name;
+      durationMinutes = pkg.durationMinutes || 60;
+      if (pkg.qrisPrice !== null && pkg.qrisPrice !== undefined && Number(pkg.qrisPrice) > 0) {
+        basePrice = Number(pkg.qrisPrice);
+      } else {
+        const activeRate = this.transactionService.calculateCurrentPackagePrice(pkg, currentDayCode);
+        basePrice = Number(activeRate || pkg.price || 0);
+      }
+    } else {
+      let customConfig = null;
+      if (settings.customPricingDynamic && Array.isArray(settings.customPricingDynamic)) {
+        customConfig = settings.customPricingDynamic.find((c: any) => c.categoryId === table.categoryId);
+      }
+      if (customConfig) {
+        const activeRate = this.transactionService.calculateCurrentPackagePrice(
+          { price: customConfig.basePrice, timeSlots: customConfig.timeSlots },
+          currentDayCode,
+        );
+        basePrice = Math.round((durationMinutes / 60) * activeRate);
+      } else {
+        basePrice = Math.round((durationMinutes / 60) * 50000);
+      }
+    }
+
+    basePrice = Math.round(basePrice);
+    if (basePrice <= 0) basePrice = 1000;
+
+    // 🧾 Terapkan Service Charge + PPN + pembulatan (rumus sama dengan pembayaran di kasir)
+    const charges = await this.transactionService.computeSelfServiceCharges(basePrice);
+
+    // Ambil kode unik 1..499
+    const existingUnpaid = await this.dataSource.getRepository(Transaction).find({
+      where: { status: TransactionStatus.UNPAID },
+      select: ['grandTotal'],
+    });
+    const takenAmounts = new Set(existingUnpaid.map((t) => Math.round(Number(t.grandTotal))));
+
+    let uniqueCode = Math.floor(Math.random() * 300) + 1;
+    let finalAmount = charges.total + uniqueCode;
+    let tries = 0;
+    while (takenAmounts.has(finalAmount) && tries < 50) {
+      uniqueCode = Math.floor(Math.random() * 499) + 1;
+      finalAmount = charges.total + uniqueCode;
+      tries++;
+    }
+
+    // Dynamic QRIS EMVCo
+    const dynamicQris = QrisUtil.generateDynamicQris(settings.clientQrisString, finalAmount);
+    const qrCodeDataUrl = await QRCode.toDataURL(dynamicQris, {
+      margin: 1,
+      width: 360,
+      color: { dark: '#000000', light: '#ffffff' },
+    });
+
+    // 🛡️ UNIFIED BILLING: Satukan penambahan waktu ke transaksi aktif meja yang sedang berjalan!
+    const activeTx = await this.transactionService.getActiveTransactionByTable(table.id, true);
+    const customerName = activeTx?.customerName || table.bookedByName || 'Customer Meja ' + table.tableName;
+
+    const selfServiceExtendMeta = {
+      selfServiceExtend: true,
+      tableId: table.id,
+      tableName: table.tableName,
+      customerName,
+      packageId: dto.packageId,
+      packageName,
+      durationMinutes,
+      basePrice,
+      charges,
+      uniqueCode,
+      amount: finalAmount,
+      dynamicQris,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (activeTx) {
+      activeTx.billingDetails = {
+        ...(activeTx.billingDetails || {}),
+        pendingSelfServiceExtend: selfServiceExtendMeta,
+      };
+      await this.dataSource.getRepository(Transaction).save(activeTx);
+
+      this.logger.log(
+        `[Self-Service Extend Order] Unified to active TX #${activeTx.invoiceNumber} | Meja: ${table.tableName} | Tamu: ${customerName} | +${durationMinutes}m | Total: Rp ${finalAmount.toLocaleString('id-ID')} (Unik: +${uniqueCode})`,
+      );
+
+      return {
+        success: true,
+        transactionId: activeTx.id,
+        invoiceNumber: activeTx.invoiceNumber,
+        tableId: table.id,
+        tableName: table.tableName,
+        customerName,
+        packageName,
+        durationMinutes,
+        basePrice,
+        charges,
+        uniqueCode,
+        amount: finalAmount,
+        qrisString: dynamicQris,
+        qrCodeDataUrl,
+        orderType: 'EXTEND',
+      };
+    }
+
+    // Fallback jika tidak ada transaksi primer (unlikely saat table IN_USE)
+    const newTx = await this.transactionService.createTransaction(
+      table.id,
+      1,
+      undefined,
+      undefined,
+      `Perpanjangan Waktu Meja ${table.tableName} (+${durationMinutes} Menit)`,
+    );
+
+    newTx.type = TransactionType.BILLIARD;
+    newTx.customerName = customerName;
+    newTx.grandTotal = finalAmount; // Nominal QRIS persis (sudah termasuk SC, PPN, pembulatan & kode unik)
+    newTx.billiardTotal = basePrice; // Harga sewa sebelum pajak (sama seperti transaksi kasir)
+    newTx.serviceChargeAmount = charges.serviceCharge;
+    newTx.vatAmount = charges.vat;
+    newTx.roundingAmount = charges.rounding;
+    newTx.packageId = dto.packageId || null;
+    newTx.billingDetails = selfServiceExtendMeta;
+    newTx.paymentDetails = [selfServiceExtendMeta];
+    newTx.remarks = `[TAMBAH WAKTU] Meja ${table.tableName} - ${customerName} (+${durationMinutes}m)`;
+
+    await this.dataSource.getRepository(Transaction).save(newTx);
+
+    this.logger.log(
+      `[Self-Service Extend Order] Order created: TX #${newTx.invoiceNumber} | Meja: ${table.tableName} | Tamu: ${customerName} | +${durationMinutes}m | Total: Rp ${finalAmount.toLocaleString('id-ID')} (Unik: +${uniqueCode})`,
+    );
+
+    return {
+      success: true,
+      transactionId: newTx.id,
+      invoiceNumber: newTx.invoiceNumber,
+      tableId: table.id,
+      tableName: table.tableName,
+      customerName,
+      packageName,
+      durationMinutes,
+      basePrice,
+      charges,
+      uniqueCode,
+      amount: finalAmount,
+      qrisString: dynamicQris,
+      qrCodeDataUrl,
+      orderType: 'EXTEND',
+    };
+  }
+
+  /**
+   * Membuat tagihan QRIS untuk pelunasan total sisa tagihan meja (Bill Settlement)
+   */
+  async createSelfServiceBillPaymentOrder(
+    idOrToken: string | number,
+    sessionSecret?: string,
+  ) {
+    const table = await this.findTableByIdOrToken(idOrToken);
+    if (table.activeSessionSecret && sessionSecret && sessionSecret !== table.activeSessionSecret) {
+      throw new ForbiddenException('Akses ditolak. Hanya pemegang sesi meja ini yang dapat membayar tagihan.');
+    }
+
+    const activeTx = await this.transactionService.getActiveTransactionByTable(table.id, true);
+    if (!activeTx) {
+      throw new BadRequestException(`Tidak ada tagihan aktif untuk Meja ${table.tableName}.`);
+    }
+
+    // Hitung sisa tagihan riil yang belum dibayar
+    const unpaidAmount = Math.max(
+      0,
+      Math.round(Number(activeTx.grandTotal || 0) - Number(activeTx.paidAmount || 0)),
+    );
+
+    if (unpaidAmount <= 0) {
+      throw new BadRequestException('Semua tagihan untuk meja ini sudah lunas.');
+    }
+
+    const settings = await this.settingsService.getSettings();
+    if (!settings.clientQrisString) {
+      throw new BadRequestException('QRIS Toko belum disetel oleh admin kasir. Silakan bayar langsung di kasir.');
+    }
+
+    // Ambil kode unik 1..499
+    const existingUnpaid = await this.dataSource.getRepository(Transaction).find({
+      where: { status: TransactionStatus.UNPAID },
+      select: ['grandTotal'],
+    });
+    const takenAmounts = new Set(existingUnpaid.map((t) => Math.round(Number(t.grandTotal))));
+
+    let uniqueCode = Math.floor(Math.random() * 300) + 1;
+    let finalAmount = unpaidAmount + uniqueCode;
+    let tries = 0;
+    while (takenAmounts.has(finalAmount) && tries < 50) {
+      uniqueCode = Math.floor(Math.random() * 499) + 1;
+      finalAmount = unpaidAmount + uniqueCode;
+      tries++;
+    }
+
+    // Dynamic QRIS EMVCo
+    const dynamicQris = QrisUtil.generateDynamicQris(settings.clientQrisString, finalAmount);
+    const qrCodeDataUrl = await QRCode.toDataURL(dynamicQris, {
+      margin: 1,
+      width: 360,
+      color: { dark: '#000000', light: '#ffffff' },
+    });
+
+    const pendingBillPayment = {
+      pendingBillPayment: true,
+      tableId: table.id,
+      tableName: table.tableName,
+      customerName: activeTx.customerName || table.bookedByName || 'Customer',
+      billAmount: unpaidAmount,
+      uniqueCode,
+      amount: finalAmount,
+      qrisString: dynamicQris,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (!activeTx.billingDetails || typeof activeTx.billingDetails !== 'object' || Array.isArray(activeTx.billingDetails)) {
+      activeTx.billingDetails = {
+        segments: Array.isArray(activeTx.billingDetails) ? activeTx.billingDetails : [],
+        pendingSelfServiceBillPayment: pendingBillPayment,
+      };
+    } else {
+      activeTx.billingDetails.pendingSelfServiceBillPayment = pendingBillPayment;
+    }
+
+    await this.dataSource.getRepository(Transaction).save(activeTx);
+
+    this.logger.log(
+      `[Self-Service Bill Settlement] QRIS created for Meja ${table.tableName} | TX #${activeTx.invoiceNumber} | Tagihan: Rp ${unpaidAmount} | Total Transfer: Rp ${finalAmount} (Unik: +${uniqueCode})`,
+    );
+
+    return {
+      success: true,
+      transactionId: activeTx.id,
+      invoiceNumber: activeTx.invoiceNumber,
+      tableId: table.id,
+      tableName: table.tableName,
+      customerName: activeTx.customerName || table.bookedByName,
+      unpaidAmount,
+      uniqueCode,
+      amount: finalAmount,
+      qrisString: dynamicQris,
+      qrCodeDataUrl,
+      orderType: 'BILL_PAYMENT',
+    };
+  }
+
+  /**
+   * Konfirmasi bahwa customer sudah berada di depan kasir untuk membayar tagihan (Slide to confirm)
+   */
+  async notifyCashierArrival(idOrToken: string | number, sessionSecret?: string) {
+    const table = await this.findTableByIdOrToken(idOrToken);
+    if (table.activeSessionSecret && sessionSecret && sessionSecret !== table.activeSessionSecret) {
+      throw new ForbiddenException('Akses ditolak.');
+    }
+
+    const activeTx = await this.transactionService.getActiveTransactionByTable(table.id, true);
+    const unpaidAmount = activeTx
+      ? Math.max(0, Math.round(Number(activeTx.grandTotal || 0) - Number(activeTx.paidAmount || 0)))
+      : 0;
+    const customerName = activeTx?.customerName || table.bookedByName || 'Customer Meja ' + table.tableName;
+
+    const isExtend = table.status === TableStatus.IN_USE || table.status === TableStatus.WARNING;
+
+    await this.setCustomerAtCashierState(table.id, {
+      tableId: table.id,
+      transactionId: activeTx?.id,
+      timestamp: new Date().toISOString(),
+      isExtend,
+    });
+
+    (table as any).customerAtCashier = true;
+    (table as any).customerAtCashierTxId = activeTx?.id;
+    (table as any).customerAtCashierTime = new Date().toISOString();
+    (table as any).customerAtCashierIsExtend = isExtend;
+
+    const payload = {
+      tableId: table.id,
+      publicToken: table.publicToken,
+      transactionId: activeTx?.id,
+      tableName: table.tableName,
+      customerName,
+      unpaidAmount,
+      isExtend,
+      status: table.status,
+      timestamp: new Date().toISOString(),
+    };
+
+    try {
+      this.billiardGateway.broadcastCustomerAtCashier(payload);
+      // 🛡️ LOAD FULL TRANSACTION DATA AGAR TIDAK BLINK MENJADI READY / AVAILABLE
+      await this.attachTransactionData(table);
+      await this.clearAllTablesCache();
+      this.billiardGateway.server.emit('tableUpdate', {
+        ...table,
+        customerAtCashier: true,
+        customerAtCashierTxId: activeTx?.id,
+        customerAtCashierTime: new Date().toISOString(),
+        customerAtCashierIsExtend: isExtend,
+      });
+      this.billiardGateway.server.emit('table_update', {
+        ...table,
+        customerAtCashier: true,
+        customerAtCashierTxId: activeTx?.id,
+        customerAtCashierTime: new Date().toISOString(),
+        customerAtCashierIsExtend: isExtend,
+      });
+    } catch (err: any) {
+      this.logger.error(`Gagal broadcast customer arrival: ${err.message}`);
+    }
+
+    return {
+      success: true,
+      message: 'Notifikasi kasir berhasil dikirim',
+      verifiedAt: new Date().toISOString(),
+      tableId: table.id,
+      tableName: table.tableName,
+      customerName,
+      unpaidAmount,
+    };
+  }
+
+  /**
+   * 🛡️ UNIFIED BILLING: Konsolidasi transaksi split yang terjadi pada meja aktif
+   * Menyatukan order F&B dan perpanjangan waktu ke dalam 1 transaksi utama sesi meja
+   */
+  async consolidateActiveTableTransactions() {
+    try {
+      const activeTables = await this.tableRepository.find({
+        where: {
+          status: Not(TableStatus.AVAILABLE),
+          deletedAt: IsNull(),
+        },
+      });
+
+      for (const table of activeTables) {
+        if (!table.startTime) continue;
+
+        // Ambil transaksi aktif meja yang sah saat ini
+        const primaryTx = await this.transactionService.getActiveTransactionByTable(table.id, true);
+        if (!primaryTx) continue;
+
+        // Cari transaksi split yang dibuat HANYA selama sesi aktif ini berlangsung (bukan sesi masa lalu)
+        const sessionStartThreshold = new Date(new Date(table.startTime).getTime() - 120000); // 2 menit sebelum startTime
+        const secondaryTxs = await this.dataSource.getRepository(Transaction).find({
+          where: {
+            tableId: table.id,
+            id: Not(primaryTx.id),
+            createdAt: MoreThanOrEqual(sessionStartThreshold),
+          },
+        });
+
+        if (secondaryTxs.length === 0) continue;
+
+        this.logger.log(
+          `[Unified Billing] Consolidating ${secondaryTxs.length} split transaction(s) into primary TX #${primaryTx.invoiceNumber} for Meja ${table.tableName}...`,
+        );
+
+        for (const secTx of secondaryTxs) {
+          // 1. Pindahkan semua order_items ke primaryTx
+          await this.dataSource
+            .createQueryBuilder()
+            .update('order_items')
+            .set({ transactionId: primaryTx.id })
+            .where('transactionId = :secId', { secId: secTx.id })
+            .execute();
+
+          // 2. Pindahkan semua transaction_payments ke primaryTx
+          await this.dataSource
+            .createQueryBuilder()
+            .update('transaction_payments')
+            .set({ transactionId: primaryTx.id })
+            .where('transactionId = :secId', { secId: secTx.id })
+            .execute();
+
+          // 3. Gabungkan paymentDetails jika ada
+          const secPayments = Array.isArray(secTx.paymentDetails)
+            ? secTx.paymentDetails
+            : secTx.paymentDetails
+            ? [secTx.paymentDetails]
+            : [];
+          if (secPayments.length > 0) {
+            const curPayments = Array.isArray(primaryTx.paymentDetails)
+              ? primaryTx.paymentDetails
+              : primaryTx.paymentDetails
+              ? [primaryTx.paymentDetails]
+              : [];
+            primaryTx.paymentDetails = [...curPayments, ...secPayments];
+          }
+
+          // 4. Hapus secondary transaction yang sudah dipindahkan
+          await this.dataSource.getRepository(Transaction).delete(secTx.id);
+        }
+
+        // 5. Simpan dan perbarui total tagihan primaryTx
+        await this.dataSource.getRepository(Transaction).save(primaryTx);
+        await this.transactionService.updateTotals(primaryTx.id);
+
+        // 6. Hubungkan kembali meja ke primaryTx dan broadcast ke layar kasir & customer
+        await this.attachTransactionData(table);
+        await this.clearAllTablesCache();
+        this.billiardGateway.broadcastTableUpdate(table);
+
+        this.logger.log(
+          `[Unified Billing] ✅ Meja ${table.tableName} BERHASIL DISATUKAN ke 1 Transaksi Tunggal #${primaryTx.invoiceNumber}!`,
+        );
+      }
+    } catch (err: any) {
+      this.logger.error(`[Unified Billing] Consolidation error: ${err?.message || err}`);
+    }
   }
 }
 

@@ -256,11 +256,23 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
     const tDate = new Date(tx.updatedAt || tx.createdAt).toLocaleDateString('id-ID', { year: '2-digit', month: '2-digit', day: '2-digit' });
     const tTime = new Date(tx.updatedAt || tx.createdAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', hour12: false }).replace(':', '.');
 
+    // Detect if this session is self-service QRIS
+    const isSelfService = Boolean(
+        tx.billingDetails?.selfService ||
+        tx.remarks?.includes('[SELF-SERVICE QRIS]') ||
+        (Array.isArray(tx.paymentDetails) && tx.paymentDetails.some((p: any) => p?.selfService || (p?.note || '').toLowerCase().includes('qris mandiri') || (p?.note || '').toLowerCase().includes('self-service'))) ||
+        (Array.isArray(tx.billingDetails) && tx.billingDetails.some((b: any) => b?.selfService))
+    );
+
     // Determine cashier: Priority to prop (active shift), then transaction data, then settings
-    const displayCashier = (cashierName || tx.createdBy?.name || settings.posWaitName || 'ADMIN').toUpperCase();
+    const displayCashier = isSelfService
+        ? 'SISTEM QRIS'
+        : (cashierName || tx.createdBy?.name || settings.posWaitName || 'ADMIN').toUpperCase();
     // Waiter = akun yang melayani / pemilik komisi. Urutan sama dengan layar display:
     // pemilik komisi → akun pembuka transaksi → pembuat transaksi. 'SYSTEM' hanya bila semuanya kosong.
-    const displayWaiter = (tx.commissionUser?.name || tx.openedBy?.name || tx.createdBy?.name || 'SYSTEM').toUpperCase();
+    const displayWaiter = isSelfService
+        ? 'SELF-SERVICE'
+        : (tx.commissionUser?.name || tx.openedBy?.name || tx.createdBy?.name || 'SYSTEM').toUpperCase();
 
     // Billiard Session Times
     const startTime = tx.startTime || tx.table?.startTime || tx.createdAt;
@@ -463,11 +475,23 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
                 </div>
 
                 <div className="grid grid-cols-[auto_1fr_auto_1fr] gap-x-2 items-baseline px-1">
-                    <span>Kasir:</span>
-                    <span className="font-bold text-right truncate">{displayCashier}</span>
-                    <span className="pl-3">Waiters:</span>
-                    <span className="font-bold text-right truncate">{displayWaiter}</span>
+                    <span>Layanan:</span>
+                    <span className={`font-bold text-right truncate ${isSelfService ? 'text-emerald-700' : ''}`}>
+                        {isSelfService ? 'QR MANDIRI' : 'KASIR MANUAL'}
+                    </span>
+                    <span className="pl-3">{isSelfService ? 'Metode:' : 'Kasir:'}</span>
+                    <span className="font-bold text-right truncate">
+                        {isSelfService ? 'QRIS (HP)' : displayCashier}
+                    </span>
                 </div>
+                {!isSelfService && (
+                    <div className="grid grid-cols-[auto_1fr_auto_1fr] gap-x-2 items-baseline px-1 text-[10px]">
+                        <span>Waiters:</span>
+                        <span className="font-bold text-right truncate">{displayWaiter}</span>
+                        <span className="pl-3"></span>
+                        <span></span>
+                    </div>
+                )}
                 {tx.member && (
                     <div className="grid grid-cols-[auto_1fr] gap-x-2 items-baseline px-1 text-[10px]">
                         <span>Membership:</span>
@@ -802,7 +826,8 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
                         const totalChange = paymentDetails.reduce((sum: number, p: any) => sum + Number(p.changeAmount || 0), 0);
                         const isCash = method?.toUpperCase() === 'CASH' || method?.toUpperCase() === 'TUNAI';
                         
-                        if (totalTendered > 0 && (isCash || totalChange > 0)) {
+                        // Uang bayar dan kembalian hanya berlaku untuk transaksi tunai/cash
+                        if (isCash && totalTendered > 0 && totalChange > 0) {
                             return (
                                 <>
                                     <div className="flex justify-between items-center text-[10px] text-slate-800">
@@ -825,15 +850,22 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
                     <div className="mt-2 space-y-1">
                         <div className="dual-dashed-line"></div>
                         <p className="text-center font-black text-[11px] mb-1">RIWAYAT PEMBAYARAN</p>
-                        {tx.paymentDetails.map((p: any, idx: number) => (
-                            <div key={idx} className="flex justify-between text-[9px]">
-                                <span>
-                                    {new Date(p.timestamp || tx.updatedAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }).replace(':', '.')}
-                                    {' '}[{(p.method || '').toUpperCase()}]{p.payer ? ` - ${p.payer.toUpperCase()}` : ''}
-                                </span>
-                                <span className="font-black">Rp{fmt(p.amount)}</span>
-                            </div>
-                        ))}
+                        {tx.paymentDetails.map((p: any, idx: number) => {
+                            const isSelf = p.selfService || isSelfService || (p.method || '').toUpperCase().includes('QRIS') || (p.note || '').toLowerCase().includes('qris') || (p.note || '').toLowerCase().includes('self-service');
+                            const rawMethod = (p.method || '').toUpperCase();
+                            const channel = isSelf ? 'QRIS MANDIRI' : (rawMethod.includes('CASH') || rawMethod.includes('TUNAI') ? 'KASIR TUNAI' : `KASIR ${rawMethod}`);
+                            const noteSuffix = p.note && !p.note.includes('Auto-Lunas') ? ` · ${p.note}` : '';
+
+                            return (
+                                <div key={idx} className="flex justify-between text-[9px]">
+                                    <span className="truncate pr-2">
+                                        {new Date(p.timestamp || tx.updatedAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }).replace(':', '.')}
+                                        {' '}[{channel}]{p.payer ? ` - ${p.payer.toUpperCase()}` : ''}{noteSuffix}
+                                    </span>
+                                    <span className="font-black shrink-0">Rp{fmt(p.amount)}</span>
+                                </div>
+                            );
+                        })}
                     </div>
                 )}
 

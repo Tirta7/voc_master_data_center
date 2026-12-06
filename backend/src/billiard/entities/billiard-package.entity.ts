@@ -42,6 +42,9 @@ export class BilliardPackage {
   price: number;
 
   @Column({ type: 'decimal', precision: 12, scale: 2, nullable: true })
+  qrisPrice: number | null;
+
+  @Column({ type: 'decimal', precision: 12, scale: 2, nullable: true })
   minutePrice: number;
 
   @Column({ type: 'decimal', precision: 5, scale: 2, nullable: true })

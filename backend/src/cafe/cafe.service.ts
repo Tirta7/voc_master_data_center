@@ -269,6 +269,7 @@ export class CafeService {
         // Note: productFinance will be saved automatically due to { cascade: true }
         // if it exists in cleanData and is properly mapped in the entity.
         const saved = await manager.save(item);
+        this.billiardGateway.server?.emit('menu_updated', { action: 'CREATE', item: saved });
 
         return saved;
       } catch (error) {
@@ -456,6 +457,7 @@ export class CafeService {
 
         const saved = await manager.save(item);
         await this.inventoryService.broadcastAvailability();
+        this.billiardGateway.server?.emit('menu_updated', { action: 'UPDATE', item: saved });
 
         return saved;
       } catch (error) {
@@ -528,6 +530,7 @@ export class CafeService {
         sku: item.sku ? `${item.sku}-DEL-${timestamp}` : undefined,
       });
       await this.menuItemRepository.softDelete(id);
+      this.billiardGateway.server?.emit('menu_updated', { action: 'DELETE', id });
 
       return {
         success: true,
@@ -553,6 +556,7 @@ export class CafeService {
           .where('freeMenuItemId = :id', { id })
           .execute();
         await this.menuItemRepository.delete(id);
+        this.billiardGateway.server?.emit('menu_updated', { action: 'DELETE', id });
         return {
           success: true,
           mode: 'hard',
@@ -567,6 +571,7 @@ export class CafeService {
           sku: item.sku ? `${item.sku}-DEL-${timestamp}` : undefined,
         });
         await this.menuItemRepository.softDelete(id);
+        this.billiardGateway.server?.emit('menu_updated', { action: 'DELETE', id });
         return {
           success: true,
           mode: 'soft',
@@ -631,14 +636,22 @@ export class CafeService {
     return this.getMenuItemById(id);
   }
 
+  public normalizeStation(target?: string | null): string {
+    if (!target) return 'KDS';
+    const clean = target.trim().toUpperCase();
+    if (['BDS', 'BAR', 'BARTENDER', 'MINUMAN'].includes(clean)) return 'BDS';
+    if (['NONE', 'DIRECT', 'STORE'].includes(clean)) return 'NONE';
+    return 'KDS'; // Default fallback: KDS (Kitchen) for KITCHEN, DAPUR, MAKANAN, etc.
+  }
+
   private getStation(item: MenuItem): string {
     // Priority 1: Item-level explicit override (if set and not null/empty)
     const itemTarget = item.productionTarget?.trim();
-    if (itemTarget) return itemTarget;
+    if (itemTarget) return this.normalizeStation(itemTarget);
 
     // Priority 2: Category productionTarget (the primary routing config)
     const catTarget = item.category?.productionTarget?.trim();
-    if (catTarget) return catTarget;
+    if (catTarget) return this.normalizeStation(catTarget);
 
     // Default fallback — kitchen
     return 'KDS';
@@ -661,11 +674,11 @@ export class CafeService {
     userId?: number,
     userName?: string,
     idempotencyKey?: string,
-  ): Promise<void> {
+  ): Promise<number[]> {
     // ── IDEMPOTENCY: check cache ───────────────────────────────────
     if (idempotencyKey) {
       const cached = await this.redisService.getIdempotency(idempotencyKey);
-      if (cached) return cached;
+      if (cached) return (cached as any).savedItemIds || [];
     }
     // ─────────────────────────────────────────────────────────────
     // --- MUTEX GUARD: Cegah double-order dari user yang sama ---
@@ -676,7 +689,7 @@ export class CafeService {
       this.logger.warn(
         `Order is already being processed (Redis Lock): ${mutexKey}, skipping redundant request.`,
       );
-      return;
+      return [];
     }
 
     // --- PER-ITEM LOCK: Cegah 2 waiter berbeda order item stok rendah bersamaan ---
@@ -701,6 +714,35 @@ export class CafeService {
 
       // 1. Resolve Transaction (Atomic context)
       let resolvedTransactionId: number | null = null;
+      if (tableId && userName !== 'Self-Service QRIS') {
+        const billiardTbl = await queryRunner.manager.findOne(Table, {
+          where: { id: tableId },
+        });
+        if (billiardTbl && billiardTbl.status !== 'available') {
+          const activeSelfTx = await queryRunner.manager.findOne(Transaction, {
+            where: {
+              tableId,
+              status: In([
+                TransactionStatus.UNPAID,
+                TransactionStatus.PARTIAL,
+                TransactionStatus.PAID,
+              ]),
+            },
+            order: { createdAt: 'DESC' },
+          });
+          const isSelfServiceSession = Boolean(
+            (billiardTbl.lastSessionData as any)?.isSelfService ||
+            activeSelfTx?.remarks?.includes('[SELF-SERVICE QRIS]') ||
+            (activeSelfTx?.billingDetails as any)?.selfService,
+          );
+          if (isSelfServiceSession) {
+            throw new BadRequestException(
+              `Meja ${billiardTbl.tableName} dibuka melalui QR Self-Service Pelanggan. Pemesanan F&B wajib dilakukan melalui scan QR di HP pelanggan (bayar langsung via QRIS) untuk mencegah kecurangan.`,
+            );
+          }
+        }
+      }
+
       if (transactionId) {
         resolvedTransactionId = transactionId;
       } else if (tableId) {
@@ -1154,8 +1196,11 @@ export class CafeService {
       if (idempotencyKey) {
         await this.redisService.setIdempotency(idempotencyKey, {
           success: true,
+          savedItemIds,
         });
       }
+
+      return savedItemIds;
     } catch (err) {
       await queryRunner.rollbackTransaction();
       throw err;
@@ -1313,7 +1358,7 @@ export class CafeService {
         }
 
         // Determine station (use persisted station first, fallback to calculation)
-        const station = item.station || this.getStation(item.menuItem);
+        const station = this.normalizeStation(item.station || this.getStation(item.menuItem));
 
         // 🛡️ CRITICAL FIX: Skip CANCELLED items entirely — they should NOT appear on KDS.
         // Items with DONE status are kept for cross-station visibility (kitchen can see what's been served),
@@ -1343,7 +1388,7 @@ export class CafeService {
         // 🛡️ Guard: Jangan tampilkan order yang tidak punya items aktif untuk KDS/BDS.
         // Ini terjadi ketika semua items di-CANCELLED setelah filter di atas.
         return (order.items || []).some((i: any) =>
-          ['KDS', 'BDS'].includes(i.station?.toUpperCase()) &&
+          ['KDS', 'BDS'].includes(this.normalizeStation(i.station)) &&
           !['DONE', 'CANCELLED'].includes(i.status?.toUpperCase() || '')
         );
       })
@@ -1406,7 +1451,7 @@ export class CafeService {
           };
         }
 
-        const station = item.station || this.getStation(item.menuItem);
+        const station = this.normalizeStation(item.station || this.getStation(item.menuItem));
 
         acc[key].items.push({
           id: item.id,
@@ -1503,7 +1548,7 @@ export class CafeService {
             if (userId) item.completedByUserId = userId;
             item.completedAt = new Date();
 
-            const station = item.station || this.getStation(item.menuItem);
+            const station = this.normalizeStation(item.station || this.getStation(item.menuItem));
 
             // ── Verifikasi Kepemilikan Komisi (Production Commission) ────────────
             // Production Commission is already tracked via completedByUserId above.
@@ -1568,14 +1613,15 @@ export class CafeService {
     quantity: number,
   ) {
     const today = new Date().toISOString().split('T')[0];
+    const targetStation = this.normalizeStation(station);
     let summary = await this.dailySummaryRepository.findOne({
-      where: { date: today, station },
+      where: { date: today, station: targetStation },
     });
 
     if (!summary) {
       summary = this.dailySummaryRepository.create({
         date: today,
-        station,
+        station: targetStation,
         totalItems: 0,
         itemsJson: JSON.stringify({}),
       });
@@ -1628,8 +1674,9 @@ export class CafeService {
 
   async getDailyStationSummary(station: string) {
     const today = new Date().toISOString().split('T')[0];
+    const targetStation = this.normalizeStation(station);
     return this.dailySummaryRepository.findOne({
-      where: { date: today, station },
+      where: { date: today, station: targetStation },
     });
   }
 

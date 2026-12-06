@@ -295,6 +295,7 @@ export default function TrialExhaustedModal({
     }
 
     let isDone = false;
+    const modalOpenedAt = Date.now();
 
     // Engine 1: SSE Stream Langsung ke VOCML (< 2 detik)
     let sseVocml: EventSource | null = null;
@@ -347,7 +348,7 @@ export default function TrialExhaustedModal({
         if (res.ok) {
           const d = await res.json();
           const lastPayTime = d.lastPayment ? new Date(d.lastPayment.created_at || d.lastPayment.createdAt || 0).getTime() : 0;
-          const isFreshPayment = lastPayTime > 0 && (Date.now() - lastPayTime < 300000);
+          const isFreshPayment = lastPayTime > 0 && lastPayTime >= modalOpenedAt - 5000;
           const hasRemainingQuota = d.trial && typeof d.trial.remaining === 'number' && d.trial.remaining > 0;
           if (isFreshPayment && hasRemainingQuota) {
             isDone = true;

@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
 // Route yang SELALU boleh diakses (bypass license check)
-const PUBLIC_PATHS = ['/activate', '/_next', '/favicon', '/manifest', '/api', '/icons', '/promos', '/sounds'];
+const PUBLIC_PATHS = ['/activate', '/play', '/self-service', '/_next', '/favicon', '/manifest', '/api', '/icons', '/promos', '/sounds'];
 
 // Ekstensi file statis yang TIDAK boleh diintersep (gambar, font, audio)
 const STATIC_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.mp3', '.mp4', '.woff', '.woff2', '.ttf'];
