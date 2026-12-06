@@ -405,11 +405,12 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
                 .reprint-watermark {
                     border: 2px solid black;
                     padding: 4px 8px;
-                    font-size: 20px;
+                    font-size: 16px;
                     font-weight: 900;
                     text-align: center;
-                    margin: 10px 0;
-                    opacity: 0.8;
+                    margin: 6px 0 8px 0;
+                    color: #000000;
+                    opacity: 1;
                 }
                 
                 .temporary-watermark {
@@ -991,7 +992,7 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
                             includeMargin={true}
                         />
                     </div>
-                    <p className="text-[7px] font-black uppercase tracking-tighter leading-tight opacity-70">
+                    <p className="text-[9px] font-black uppercase tracking-tight leading-snug text-black mt-1">
                         {isTemporary ? "⚠️ NOTA SEMENTARA - BUKAN BUKTI BAYAR SAH ⚠️" : "SCAN QR UNTUK VERIFIKASI KEASLIAN NOTA"}
                     </p>
                 </div>
@@ -1012,40 +1013,44 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
                         if (parts.length > 4) bInstruction = parts[4];
                     }
                     return (
-                        <div className="my-3 border-y border-dashed border-slate-400 py-2">
+                        <div className="my-3 border-y border-dashed border-black py-2 text-black">
                             <p className="font-black text-[12px] uppercase mb-1">*** BOUNCE-BACK PROMO ***</p>
-                            <p className="font-bold text-[9px] leading-tight mb-1">
+                            <p className="font-bold text-[10px] leading-snug mb-1">
                                 Bawa struk ini pada kunjungan berikutnya<br/>untuk menikmati HADIAH SPESIAL Anda!
                             </p>
                             <p className="font-black text-[12px] mt-1">Kode Klaim: {bCode}</p>
                             {bInstruction ? (
-                                <p className="font-bold text-[8px] italic">(Tunjukkan ke kasir <span className="uppercase text-slate-800 font-black">{bInstruction}</span>)</p>
+                                <p className="font-bold text-[9px] italic">(Tunjukkan ke kasir <span className="uppercase text-black font-black">{bInstruction}</span>)</p>
                             ) : (
-                                <p className="font-bold text-[8px] italic">(Tunjukkan ke kasir)</p>
+                                <p className="font-bold text-[9px] italic">(Tunjukkan ke kasir)</p>
                             )}
-                            <p className="font-bold text-[8px] italic">(Berlaku s/d {bExpiry})</p>
+                            <p className="font-bold text-[9px] italic">(Berlaku s/d {bExpiry})</p>
                             {bMinTx > 0 && (
-                                <p className="font-bold text-[8px] italic mt-0.5">(Min. Transaksi Rp {fmt(bMinTx)})</p>
+                                <p className="font-bold text-[9px] italic mt-0.5">(Min. Transaksi Rp {fmt(bMinTx)})</p>
                             )}
                         </div>
                     );
                 })()}
 
-                <p className="font-black text-[10px] mb-2">{settings.invoiceFooterNote || 'TERIMA KASIH ATAS KUNJUNGAN ANDA'}</p>
+                <p className="font-black text-[11px] leading-snug text-black mt-2 mb-2 uppercase">
+                    {settings.invoiceFooterNote || 'TERIMA KASIH ATAS KUNJUNGAN ANDA'}
+                </p>
 
-                <div className="mt-6 pt-4 border-t border-dashed border-slate-400 relative">
-                    <div className="absolute -top-3 left-1/2 -translate-x-1/2 bg-white px-4 text-[7px] font-black tracking-[0.2em] whitespace-nowrap opacity-50">
-                        VOC BILLIARD & CAFE SYSTEM
-                    </div>
-
-                    <p className="text-[9px] font-black tracking-widest leading-none mb-1 opacity-80">
-                        POWERED BY VOC BILLIARD & CAFE
+                <div className="mt-2 pt-2 border-t border-dashed border-black text-black space-y-1">
+                    <p className="text-[9px] font-black tracking-[0.12em] leading-snug uppercase text-black">
+                        VOC BILLIARD &amp; CAFE SYSTEM
                     </p>
-                    <p className="text-[7px] font-bold leading-tight opacity-60 uppercase">
+                    <p className="text-[10px] font-black tracking-wide leading-snug uppercase text-black">
+                        POWERED BY VOC BILLIARD &amp; CAFE
+                    </p>
+                    <p className="text-[9px] font-bold leading-snug uppercase text-black">
                         Solusi Manajemen Station Terintegrasi IoT<br />
-                        Automasi Meja • Billing Real-time • AI Analytics<br />
-                        Info Kerjasama:<br /> 
-                        IG: @voc_billiard_management | WA: 08-9999-64538
+                        Automasi Meja • Billing Real-time • AI Analytics
+                    </p>
+                    <p className="text-[9px] font-black leading-snug uppercase text-black pt-0.5">
+                        Info Kerjasama:<br />
+                        IG: @voc_billiard_management<br />
+                        WA: 08-9999-64538
                     </p>
                 </div>
             </div>

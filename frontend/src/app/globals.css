@@ -234,30 +234,6 @@ input[type="time"]::-webkit-date-and-time-value {
    PRINTER OPTIMIZATION (Thermal & Office)
    ────────────────────────────────────────────────────────────────────────── */
 @media print {
-  /* 1. Global Reset: Sembunyikan SEMUA elemen tampilan */
-  body * {
-    visibility: hidden !important;
-  }
-
-  /* 2. Hanya faktur / receipt invoice yang terlihat dan dicetak */
-  #printable-invoice,
-  #printable-invoice * {
-    visibility: visible !important;
-  }
-
-  #printable-invoice {
-    position: absolute !important;
-    left: 0 !important;
-    top: 0 !important;
-    width: 100% !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    background: white !important;
-    color: black !important;
-    display: block !important;
-    z-index: 999999 !important;
-  }
-
   html, body {
     background: white !important;
     margin: 0 !important;
@@ -266,15 +242,30 @@ input[type="time"]::-webkit-date-and-time-value {
     overflow: visible !important;
   }
 
-  /* 3. Sembunyikan elemen overlay, dialog, modal, banner dari cetak */
+  /* Sembunyikan elemen navigasi & overlay non-cetak */
   .print\:hidden,
   .license-banner-container,
-  [role="dialog"],
-  [role="alertdialog"],
-  .fixed,
-  header, footer, nav, aside, .sidebar, .toast-container {
+  nav, aside, .sidebar, .toast-container {
     display: none !important;
     visibility: hidden !important;
+  }
+
+  /* Pastikan container cetak (modal reprint, invoice kasir, preview) selalu tampil */
+  #printable-invoice,
+  #printable-invoice *,
+  .print-visible-modal-container,
+  .print-visible-modal-container * {
+    visibility: visible !important;
+  }
+
+  #printable-invoice {
+    position: static !important;
+    width: 100% !important;
+    margin: 0 auto !important;
+    padding: 0 !important;
+    background: white !important;
+    color: black !important;
+    display: block !important;
   }
 }
 
