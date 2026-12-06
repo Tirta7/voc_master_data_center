@@ -327,49 +327,64 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
 
     const pWidth = Number(settings.printerWidth || 80);
     const containerWidth = pWidth === 58 ? '48mm' : (pWidth === 75 ? '64mm' : '72mm');
-    const fontSizeBase = pWidth === 58 ? '9px' : '11px';
-    const headerSize = pWidth === 58 ? '18px' : '22px';
+    const fontSizeBase = pWidth === 58 ? '10px' : '11px';
+    const headerSize = pWidth === 58 ? '14px' : '16px';
 
-    const itemsDetailStr = items.map((i: any) => `- ${(i.customName || i.menuItem?.name || 'ITEM').toUpperCase()} (${Number(i.quantity)}x)${isTemporary ? (i.isPaid ? ' [LUNAS]' : ' [PENDING]') : ''}`).join('\n');
+    const tableNameStr = (
+        tx.tableName ||
+        tx.table?.tableName ||
+        tx.cafeTable?.tableName ||
+        (tx.tableId ? `MEJA ${tx.tableId}` : (tx.cafeTableId ? `CAFE-${tx.cafeTableId}` : 'WALK-IN'))
+    ).toUpperCase();
+
+    const custNameStr = (
+        tx.customerName && tx.customerName.toUpperCase() !== 'CUSTOMER'
+            ? tx.customerName
+            : (tx.member?.name || tx.customerName || '-')
+    ).toUpperCase();
+
+    const hasContact = Boolean((bizContact && bizContact !== '-') || bizSocmed);
+    const hasAdjustments =
+        (tx.voucherCode && Number(tx.voucherDiscountAmount) > 0) ||
+        totalDiscount > 0 ||
+        scAmount > 0 ||
+        taxAmount > 0 ||
+        rounding !== 0;
 
     return (
         <div className="receipt-container mx-auto">
             <style jsx>{`
                 .receipt-container {
-                    font-family: 'Courier New', 'Courier', 'Liberation Mono', monospace;
+                    font-family: 'Courier New', Courier, monospace;
                     width: ${containerWidth};
                     max-width: 100%;
-                    background: white;
-                    padding: 5mm ${pWidth === 58 ? '2mm' : '4mm'} 10mm ${pWidth === 58 ? '2mm' : '4mm'};
-                    line-height: 1.1;
-                    color: black;
+                    background: #ffffff;
+                    padding: 2mm ${pWidth === 58 ? '1.5mm' : '2.5mm'} 4mm ${pWidth === 58 ? '1.5mm' : '2.5mm'};
+                    line-height: 1.25;
+                    color: #000000;
                     box-sizing: border-box;
                     margin: 0 auto !important;
-                    font-weight: 700;
+                    font-weight: 600;
                     font-size: ${fontSizeBase};
-                    letter-spacing: -0.3px;
+                    letter-spacing: 0px;
                     -webkit-font-smoothing: none;
                     -moz-osx-font-smoothing: grayscale;
-                    text-rendering: optimizeLegibility;
-                }
-                
-                .dashed-line {
-                    border-top: 1px dashed black;
-                    margin: 4px 0;
-                    width: 100%;
                 }
 
-                .dual-dashed-line {
-                    border-top: 1px dashed black;
-                    border-bottom: 1px dashed black;
-                    height: 3px;
-                    margin: 4px 0;
+                .receipt-container * {
+                    color: #000000 !important;
+                    border-color: #000000 !important;
+                }
+
+                .dashed-line {
+                    border-top: 1px dashed #000000;
+                    margin: 3px 0;
                     width: 100%;
                 }
 
                 @media print {
                     @page {
-                        margin: 10mm auto;
+                        margin: 2mm auto;
                         size: ${pWidth}mm auto;
                     }
                     *, *::before, *::after {
@@ -381,45 +396,39 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
                         margin: 0 auto !important;
                         padding: 0 !important;
                         height: auto !important;
-                        display: flex !important;
-                        justify-content: center !important;
+                        background: #ffffff !important;
                     }
                     .receipt-container {
                         width: ${containerWidth};
                         max-width: ${containerWidth};
-                        padding: 5mm 2mm 5mm 2mm !important;
+                        padding: 1mm 1.5mm 3mm 1.5mm !important;
                         margin: 0 auto !important;
                         border: none !important;
-                        /* Thermal printer = continuous roll paper, NO page breaks */
                         page-break-inside: avoid !important;
                         break-inside: avoid !important;
-                        page-break-before: avoid !important;
-                        page-break-after: avoid !important;
                     }
                     .receipt-container * {
                         page-break-inside: avoid !important;
                         break-inside: avoid !important;
                     }
                 }
-                
+
                 .reprint-watermark {
-                    border: 2px solid black;
-                    padding: 4px 8px;
-                    font-size: 16px;
-                    font-weight: 900;
+                    border: 1.5px solid #000000;
+                    padding: 2px 4px;
+                    font-size: 11px;
+                    font-weight: 700;
                     text-align: center;
-                    margin: 6px 0 8px 0;
-                    color: #000000;
-                    opacity: 1;
+                    margin: 0 0 4px 0;
                 }
-                
+
                 .temporary-watermark {
-                    border: 2px dashed black;
-                    padding: 6px;
-                    font-size: 16px;
-                    font-weight: 900;
+                    border: 1.5px dashed #000000;
+                    padding: 3px 4px;
+                    font-size: 11px;
+                    font-weight: 700;
                     text-align: center;
-                    margin: 10px 0;
+                    margin: 0 0 4px 0;
                     line-height: 1.2;
                 }
             `}</style>
@@ -438,173 +447,123 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
             )}
 
             {/* Header Branding */}
-            <div className="text-center mb-1">
-                <p className="font-bold tracking-[0.1em]" style={{ fontSize: headerSize }}>{bizName}</p>
-                <p className="text-[10px] leading-tight mb-0.5">{bizAddress}</p>
-                <p className="text-[10px] leading-tight flex justify-center gap-4">
-                    <span>CS:{bizContact || '-'}</span>
-                    <span>IG:{bizSocmed || ''}</span>
-                </p>
-                <div className="dashed-line mt-1"></div>
+            <div className="text-center">
+                <p className="font-bold uppercase leading-tight" style={{ fontSize: headerSize }}>{bizName}</p>
+                {bizAddress && <p className="text-[10px] leading-tight">{bizAddress}</p>}
+                {hasContact && (
+                    <p className="text-[10px] leading-tight">
+                        {bizContact && bizContact !== '-' ? `Telp:${bizContact}` : ''}
+                        {bizContact && bizContact !== '-' && bizSocmed ? ' | ' : ''}
+                        {bizSocmed ? `IG:${bizSocmed}` : ''}
+                    </p>
+                )}
             </div>
+            <div className="dashed-line"></div>
 
-            {/* Meta Info Section */}
-            <div className="text-[11px] mb-2 space-y-0.5">
-                <div className="text-center mt-1 mb-1">
-                    <p className="font-bold text-[10.5px] leading-tight tracking-[0.05em]">NO. INVOICE</p>
-                    <p className="font-bold text-[12px] leading-none">{tx.invoiceNumber}</p>
+            {/* Meta Info Section (Padat & Hemat Kertas) */}
+            <div className="space-y-0.5 text-[10px]">
+                <div className="flex justify-between gap-1">
+                    <span className="font-bold truncate">#{tx.invoiceNumber}</span>
+                    <span className="shrink-0">{tDate} {tTime}</span>
                 </div>
-                <div className="text-center">
-                    <p className="font-bold">Tanggal: {tDate}, {tTime}</p>
+                <div className="flex justify-between gap-1">
+                    <span className="font-bold truncate">{tableNameStr} • {custNameStr}</span>
+                    <span className="shrink-0">{isSelfService ? 'QRIS' : displayCashier}</span>
                 </div>
-                <div className="dashed-line"></div>
-
-                <div className="grid grid-cols-[auto_1fr_auto_1fr] gap-x-2 items-baseline px-1">
-                    <span>Customer:</span>
-                    <span className="font-bold text-right truncate">
-                        {/* Tampilkan customer name, hindari default STANDALONE 'Customer' jika ada data lebih baik */}
-                        {(tx.customerName && tx.customerName.toUpperCase() !== 'CUSTOMER'
-                            ? tx.customerName
-                            : (tx.member?.name || tx.customerName || '-')).toUpperCase()}
-                    </span>
-                    <span className="pl-3"></span>
-                    <span className="font-bold text-right">
-                        {/* Prioritas: nama table dari relasi/snapshot, lalu fallback ke ID */}
-                        {(tx.tableName || tx.table?.tableName || tx.cafeTable?.tableName
-                            || (tx.tableId ? `MEJA ${tx.tableId}` : (tx.cafeTableId ? `MEJA CAFE-${tx.cafeTableId}` : 'WALK-IN'))).toUpperCase()}
-                    </span>
-                </div>
-
-                <div className="grid grid-cols-[auto_1fr_auto_1fr] gap-x-2 items-baseline px-1">
-                    <span>Layanan:</span>
-                    <span className={`font-bold text-right truncate ${isSelfService ? 'text-emerald-700' : ''}`}>
-                        {isSelfService ? 'QR MANDIRI' : 'KASIR MANUAL'}
-                    </span>
-                    <span className="pl-3">{isSelfService ? 'Metode:' : 'Kasir:'}</span>
-                    <span className="font-bold text-right truncate">
-                        {isSelfService ? 'QRIS (HP)' : displayCashier}
-                    </span>
-                </div>
-                {!isSelfService && (
-                    <div className="grid grid-cols-[auto_1fr_auto_1fr] gap-x-2 items-baseline px-1 text-[10px]">
-                        <span>Waiters:</span>
-                        <span className="font-bold text-right truncate">{displayWaiter}</span>
-                        <span className="pl-3"></span>
-                        <span></span>
+                {!isSelfService && displayWaiter && displayWaiter !== '-' && displayWaiter !== displayCashier && (
+                    <div className="flex justify-between gap-1">
+                        <span>Waiter: {displayWaiter}</span>
                     </div>
                 )}
                 {tx.member && (
-                    <div className="grid grid-cols-[auto_1fr] gap-x-2 items-baseline px-1 text-[10px]">
-                        <span>Membership:</span>
-                        <div className="text-right">
-                            <span className="font-black underline">{(tx.member.tier?.name || 'REGULER').toUpperCase()}</span>
-                            <p className="text-[9px] opacity-70">ID: {tx.member.memberCode}</p>
-                        </div>
+                    <div className="flex justify-between gap-1">
+                        <span>Member: {(tx.member.tier?.name || 'REGULER').toUpperCase()}</span>
+                        <span>{tx.member.memberCode}</span>
                     </div>
                 )}
-                <div className="dashed-line"></div>
             </div>
+            <div className="dashed-line"></div>
 
             {/* Table Header */}
-            <div className="flex justify-between text-[11px] font-bold mb-1 px-1">
-                <span className="w-40 text-left">ITEM</span>
-                <span className="w-10 text-center">QTY</span>
-                <span className="flex-1 text-right">JUMLAH</span>
+            <div className="flex justify-between text-[10px] font-bold">
+                <span className="flex-1 text-left">ITEM</span>
+                <span className="w-7 text-center">QTY</span>
+                <span className="w-16 text-right">JUMLAH</span>
             </div>
-            <div className="dashed-line mt-0"></div>
+            <div className="dashed-line"></div>
 
-            {/* ── Billiard Session ── */}
+            {/* ── Billiard Session (Ringkas & Jelas) ── */}
             {(currentBilliardPortion > 0 || tx.type === 'BILLIARD' || tx.tableId) && (
-                <div className="text-[11px] mb-2 px-1">
-                    <p className="font-black mb-1 text-[12px]">RENTAL STATION :</p>
-                    <div className="space-y-1">
-                        <p className="text-[11px] font-black pl-2">MODE : {String(tx.fareName || 'Open Table').toUpperCase()}</p>
-                        <p className="font-black text-[11px] pl-2">{displayDuration}</p>
+                <div className="space-y-0.5 text-[10px]">
+                    {effectiveBillingDetails.length > 0 ? (
+                        (() => {
+                            const initial = effectiveBillingDetails.filter((seg: any) => !seg.isExtension);
+                            const extensions = effectiveBillingDetails.filter((seg: any) => seg.isExtension);
 
-
-
-                        <div className="space-y-0.5 text-[11px] pl-2">
-                            <div className="flex justify-between">
-                                <span>START: {startTime ? new Date(startTime).toLocaleDateString('id-ID', { year: '2-digit', month: '2-digit', day: '2-digit' }) : '--/--/--'}</span>
-                                <span className="font-black">{formatTime(startTime)}</span>
-                            </div>
-                            <div className="flex justify-between">
-                                <span>END : {isOngoing ? <span className="text-indigo-600 animate-pulse">(BERJALAN)</span> : (endTime ? new Date(endTime).toLocaleDateString('id-ID', { year: '2-digit', month: '2-digit', day: '2-digit' }) : '--/--/--')}</span>
-                                <span className="font-black">{isOngoing ? '... : ...' : formatTime(endTime)}</span>
-                            </div>
+                            return (
+                                <>
+                                    {initial.map((seg: any, i: number) => {
+                                        const durLabel = typeof seg.duration === 'string'
+                                            ? seg.duration
+                                            : (seg.duration > 0 ? `${seg.duration}m` : '');
+                                        return (
+                                            <div key={`init-${i}`} className="flex justify-between items-baseline gap-1">
+                                                <span className="font-bold flex-1 uppercase truncate">
+                                                    {seg.title || tx.fareName || 'SEWA MEJA'}{durLabel ? ` (${durLabel})` : ''}
+                                                </span>
+                                                <span className="w-7 text-center">1</span>
+                                                <span className="w-16 text-right font-bold shrink-0">Rp{fmt(seg.subtotal || seg.amount || 0)}</span>
+                                            </div>
+                                        );
+                                    })}
+                                    {extensions.map((seg: any, i: number) => {
+                                        const mins = Number(seg.duration || 0);
+                                        const durLabel = mins % 60 === 0 && mins > 0 ? `${mins / 60}j` : `${mins}m`;
+                                        return (
+                                            <div key={`ext-${i}`} className="flex justify-between items-baseline gap-1">
+                                                <span className="font-bold flex-1 uppercase truncate">
+                                                    + {seg.title || 'EXTEND'} ({durLabel})
+                                                </span>
+                                                <span className="w-7 text-center">1</span>
+                                                <span className="w-16 text-right font-bold shrink-0">Rp{fmt(seg.subtotal || seg.amount || 0)}</span>
+                                            </div>
+                                        );
+                                    })}
+                                </>
+                            );
+                        })()
+                    ) : (
+                        <div className="flex justify-between items-baseline gap-1">
+                            <span className="font-bold flex-1 uppercase truncate">{String(tx.fareName || 'OPEN TABLE').toUpperCase()}</span>
+                            <span className="w-7 text-center">1</span>
+                            <span className="w-16 text-right font-bold shrink-0">Rp{fmt(currentBilliardPortion)}</span>
                         </div>
+                    )}
 
-                        {/* Billing breakdown segments */}
-                        <div className="mt-1 space-y-1 pl-4 border-l border-slate-100 ml-2">
-                            {effectiveBillingDetails.length > 0 ? (
-                                (() => {
-                                    const initial = effectiveBillingDetails.filter((seg: any) => !seg.isExtension);
-                                    const extensions = effectiveBillingDetails.filter((seg: any) => seg.isExtension);
+                    {/* Jam Main dalam 1 baris padat (HH:MM tanpa detik) */}
+                    {(() => {
+                        const fmtHM = (d: any) => {
+                            if (!d) return '--:--';
+                            const dt = new Date(d);
+                            if (isNaN(dt.getTime())) return '--:--';
+                            return dt.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', hour12: false }).replace('.', ':');
+                        };
+                        const cleanDur = (displayDuration || '')
+                            .replace(' Hour : ', 'j ')
+                            .replace(' Minute : ', 'm ')
+                            .replace(' Second', 'd')
+                            .replace(/\s*00d$/, '')
+                            .replace(/^0j\s*/, '')
+                            .trim();
+                        return (
+                            <div className="text-[9px] pl-1">
+                                {fmtHM(startTime)} - {isOngoing ? 'BERJALAN' : fmtHM(endTime)}
+                                {cleanDur ? ` (${cleanDur})` : ''}
+                            </div>
+                        );
+                    })()}
 
-                                    return (
-                                        <>
-                                            {/* 1. Initial Mode(s) */}
-                                            {initial.map((seg: any, i: number) => {
-                                                const durLabel = typeof seg.duration === 'string'
-                                                    ? seg.duration
-                                                    : (seg.duration > 0 ? `${seg.duration}m` : '');
-
-                                                const startTime = seg.startTimeFormatted || '';
-                                                const isRunning = !seg.endTimeFormatted && tx.status !== 'PAID';
-                                                const timeRange = startTime ? ` (${startTime}${isRunning ? '-...' : ''})` : '';
-
-                                                const rateStr = seg.ratePerHour ? ` @Rp${fmt(seg.ratePerHour)}` : '';
-                                                const label = `• ${seg.title || 'Mode'} (${durLabel})${timeRange}${rateStr}`;
-
-                                                return (
-                                                    <div key={`init-${i}`} className="flex justify-between text-[11px] items-baseline">
-                                                        <span className="font-bold flex-1 pr-2 uppercase">{label}</span>
-                                                        <span className="font-black text-right min-w-[80px]">Rp{fmt(seg.subtotal || seg.amount || 0)}</span>
-                                                    </div>
-                                                );
-                                            })}
-
-                                            {/* 2. Extensions Section */}
-                                            {extensions.length > 0 && (
-                                                <div className="mt-2 space-y-1">
-                                                    <p className="font-black text-[11px] uppercase tracking-wider">EXTEND :</p>
-                                                    {extensions.map((seg: any, i: number) => {
-                                                        const mins = Number(seg.duration || 0);
-                                                        const durLabel = mins % 60 === 0
-                                                            ? `${mins / 60} Jam (${mins}m)`
-                                                            : `${mins} Menit`;
-
-                                                        const timeRange = (seg.startTimeFormatted && seg.endTimeFormatted)
-                                                            ? ` (${seg.startTimeFormatted}-${seg.endTimeFormatted})`
-                                                            : '';
-
-                                                        // Format: - [Title] [Duration] [TimeRange]
-                                                        const label = `- ${seg.title || 'Extend'} ${durLabel}${timeRange}`;
-
-                                                        return (
-                                                            <div key={`ext-${i}`} className="flex justify-between text-[11px] items-baseline pl-1">
-                                                                <span className="font-bold flex-1 pr-2 uppercase">{label}</span>
-                                                                <span className="font-black text-right min-w-[80px]">Rp{fmt(seg.subtotal || seg.amount || 0)}</span>
-                                                            </div>
-                                                        );
-                                                    })}
-                                                </div>
-                                            )}
-                                        </>
-                                    );
-                                })()
-                            ) : (
-                                <div className="flex justify-between text-[11px]">
-                                    <span className="font-black">{String(tx.fareName || 'OPEN TABLE').toUpperCase()}</span>
-                                    <span className="font-black text-right">Rp{fmt(currentBilliardPortion)}</span>
-                                </div>
-                            )}
-                        </div>
-                    </div>
-
-                    {/* PAID via member wallet badge - REMOVED so it flows to Grand Total instead */}
-                    <div className="dashed-line mt-1"></div>
-                    {/* Inline Billiard Discount Calculation */}
+                    {/* Inline Billiard Discount */}
                     {(() => {
                         let billiardDiscPercent = 0;
                         if (tx.member?.tier?.discountConfig) {
@@ -613,76 +572,46 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
                                 ? birthdayPct
                                 : Number(cfg.billiardOpen || cfg.billiardPackage || 0);
                         }
+                        if (billiardDiscPercent <= 0) return null;
                         const billiardDiscVal = Math.round(currentBilliardPortion * (billiardDiscPercent / 100));
-
-                        // Only show the summary block if there's a discount or if segments are empty
-                        const showSummary = billiardDiscPercent > 0 || effectiveBillingDetails.length === 0;
-
-                        if (!showSummary) return null;
-
                         return (
-                            <div className="text-[11px] px-1 space-y-0.5 mt-1 border-t border-slate-100 pt-1 font-bold">
-                                {effectiveBillingDetails.length === 0 && (
-                                    <div className="flex justify-between">
-                                        <span>Subtotal Sesi</span>
-                                        <span>Rp{fmt(currentBilliardPortion)}</span>
-                                    </div>
-                                )}
-                                {billiardDiscPercent > 0 && (
-                                    <div className="flex justify-between">
-                                        <span>{useBirthdayDiscount ? 'Disc Birthday' : `Disc ${tx.member?.tier?.name}`} ({billiardDiscPercent}%)</span>
-                                        <span>-Rp{fmt(billiardDiscVal)}</span>
-                                    </div>
-                                )}
+                            <div className="flex justify-between text-[9px] pl-1">
+                                <span>{useBirthdayDiscount ? 'Disc Birthday' : `Disc ${tx.member?.tier?.name}`} ({billiardDiscPercent}%)</span>
+                                <span>-Rp{fmt(billiardDiscVal)}</span>
                             </div>
                         );
                     })()}
-                    <div className="dashed-line"></div>
                 </div>
             )}
 
             {/* ── Topup Section ── */}
             {tx.type === 'TOPUP' && (
-                <div className="text-[11px] mb-2 px-1">
-                    <div className="grid grid-cols-[1fr_25px_auto] gap-x-2 items-start text-[10px]">
-                        <span className="leading-tight">TOP SALDO</span>
-                        <span className="text-center">1</span>
-                        <span className="text-right font-bold min-w-[70px]">Rp{fmt(tx.grandTotal)}</span>
+                <div className="text-[10px]">
+                    <div className="flex justify-between items-baseline gap-1">
+                        <span className="flex-1 font-bold">TOPUP SALDO</span>
+                        <span className="w-7 text-center">1</span>
+                        <span className="w-16 text-right font-bold">Rp{fmt(tx.grandTotal)}</span>
                     </div>
-                    {tx.paymentDetails?.[0]?.method && (
-                        <div className="flex justify-between text-[9px] text-gray-500 mt-0.5 pl-1">
-                            <span>Metode Pembayaran</span>
-                            <span className="font-bold uppercase">{tx.paymentDetails[0].method}</span>
-                        </div>
-                    )}
-                    <div className="dashed-line mt-1"></div>
                 </div>
             )}
 
             {/* ── Cafe Items grouped by category ── */}
-            <div className="space-y-1">
-                {Object.entries(groups).map(([label, catItems]) => {
-                    if (catItems.length === 0) return null;
-                    return (
-                        <div key={label} className="mb-1">
-                            <p className="font-bold text-[11px] mb-0.5">{label} :</p>
-                            <div className="space-y-0.5">
+            {Object.values(groups).some((arr) => arr.length > 0) && (
+                <div className={`${(currentBilliardPortion > 0 || tx.type === 'BILLIARD' || tx.tableId) ? 'mt-1 pt-1 border-t border-dashed border-black' : ''} space-y-0.5 text-[10px]`}>
+                    {Object.entries(groups).map(([label, catItems]) => {
+                        if (catItems.length === 0) return null;
+                        return (
+                            <React.Fragment key={label}>
                                 {catItems.map((item: any, i: number) => {
                                     const isBundle = item.bundleGroupId || item.isBundle;
                                     const origTotal = item.priceAtOrder * item.quantity;
-
-                                    // Children lookup
                                     const children = item.bundleGroupId ? (bundleChildren[item.bundleGroupId] || []) : [];
 
-                                    // Determine tier discount
                                     let itemDiscPercent = 0;
                                     let discVal = 0;
-                                    let isPromoCoret = false;
-
                                     if (Number(item.discountAmount) > 0) {
-                                        discVal = Number(item.discountAmount); // Total discount for this row
+                                        discVal = Number(item.discountAmount);
                                         itemDiscPercent = Number(item.discountPercentage) || 0;
-                                        isPromoCoret = true;
                                     } else if (tx.member?.tier?.discountConfig) {
                                         const cfg = tx.member.tier.discountConfig as any;
                                         const catName = typeof item.menuItem?.category === 'object' ? item.menuItem?.category?.name : item.menuItem?.category;
@@ -693,49 +622,32 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
                                     }
 
                                     return (
-                                        <React.Fragment key={i}>
-                                            <div className="mb-1">
-                                                <div className="grid grid-cols-[1fr_25px_auto] gap-x-2 items-start text-[10px] px-1">
-                                                    <span className="leading-tight">
-                                                        {isBundle && !((item.customName || item.menuItem?.name || '').toUpperCase().includes('[PAKET]')) ? `[PAKET] ` : ''}
-                                                        {(item.customName || item.menuItem?.name || 'ITEM').toUpperCase()}
-                                                        {discVal > 0 && <span className="ml-1 text-[8px] bg-red-100 text-red-600 px-1 py-0.5 rounded font-black border border-red-300 inline-block">[PROMO]</span>}
-                                                        {isTemporary && (item.isPaid ? ' [LUNAS]' : ' [PENDING]')}
-                                                    </span>
-                                                    <span className="text-center">{Number(item.quantity)}</span>
-                                                    <span className="text-right font-bold min-w-[70px]">
-                                                        {discVal > 0 ? (
-                                                            <div className="flex flex-col items-end">
-                                                                <span className="text-[9px] line-through text-slate-400 font-normal">Rp{fmt(origTotal)}</span>
-                                                                <span>Rp{fmt(Math.max(0, origTotal - discVal))}</span>
-                                                            </div>
-                                                        ) : (
-                                                             `Rp${fmt(origTotal)}`
-                                                        )}
-                                                    </span>
-                                                </div>
-                                                {discVal > 0 && (
-                                                    <div className="text-[9px] font-bold text-red-600 pr-1 text-right mt-0.5">
-                                                        {isPromoCoret ? (
-                                                            `* Diskon Promo Item: -Rp${fmt(discVal)}`
-                                                        ) : (
-                                                            `${itemDiscPercent > 0 ? (useBirthdayDiscount ? 'Disc Birthday' : `Disc ${tx.member?.tier?.name || 'Member'}`) : 'Disc Promo'} ${itemDiscPercent > 0 ? `(${itemDiscPercent}%)` : ''}: -Rp${fmt(discVal)}`
-                                                        )}
-                                                    </div>
-                                                )}
+                                        <React.Fragment key={`${label}-${i}`}>
+                                            <div className="flex justify-between items-start gap-1">
+                                                <span className="flex-1 uppercase leading-tight">
+                                                    {isBundle && !((item.customName || item.menuItem?.name || '').toUpperCase().includes('[PAKET]')) ? `[PKT] ` : ''}
+                                                    {(item.customName || item.menuItem?.name || 'ITEM').toUpperCase()}
+                                                    {isTemporary && item.isPaid ? ' [LUNAS]' : ''}
+                                                </span>
+                                                <span className="w-7 text-center shrink-0">{Number(item.quantity)}</span>
+                                                <span className="w-16 text-right font-bold shrink-0">
+                                                    Rp{fmt(Math.max(0, origTotal - discVal))}
+                                                </span>
                                             </div>
-
-                                            {/* Render Children immediately below Header */}
+                                            {discVal > 0 && (
+                                                <div className="text-[9px] text-right">
+                                                    Disc {itemDiscPercent > 0 ? `${itemDiscPercent}% ` : ''}-Rp{fmt(discVal)}
+                                                </div>
+                                            )}
                                             {children.map((child: any, idx: number) => {
                                                 const childTotal = child.priceAtOrder * child.quantity;
                                                 return (
-                                                    <div key={`child-${idx}`} className="grid grid-cols-[1fr_25px_auto] gap-x-2 items-start text-[10px] px-1 mb-0.5">
-                                                        <span className="pl-4 block opacity-80 italic leading-tight">
+                                                    <div key={`child-${idx}`} className="flex justify-between items-start gap-1 text-[9px] pl-2">
+                                                        <span className="flex-1 leading-tight">
                                                             - {(child.customName || child.menuItem?.name || 'ITEM').toUpperCase()}
-                                                            {isTemporary && (child.isPaid ? ' [LUNAS]' : ' [PENDING]')}
                                                         </span>
-                                                        <span className="text-center">{Number(child.quantity)}</span>
-                                                        <span className="text-right font-bold min-w-[70px]">
+                                                        <span className="w-7 text-center shrink-0">{Number(child.quantity)}</span>
+                                                        <span className="w-16 text-right shrink-0">
                                                             {childTotal > 0 ? `Rp${fmt(childTotal)}` : ''}
                                                         </span>
                                                     </div>
@@ -744,314 +656,207 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
                                         </React.Fragment>
                                     );
                                 })}
-                            </div>
-                        </div>
-                    );
-                })}
-            </div>
+                            </React.Fragment>
+                        );
+                    })}
+                </div>
+            )}
 
             <div className="dashed-line"></div>
 
-            {/* ── Totals Section ── */}
-            <div className="text-[11px] font-bold space-y-1 px-1 mt-1">
-                <div className="flex justify-between text-[12px] font-black">
-                    <span>SUBTOTAL</span>
-                    <span>Rp{fmt(subtotal)}</span>
-                </div>
+            {/* ── Totals Section (Hanya tampilkan Subtotal jika ada diskon/pajak/SC) ── */}
+            <div className="text-[10px] space-y-0.5">
+                {hasAdjustments && (
+                    <div className="flex justify-between">
+                        <span>SUBTOTAL</span>
+                        <span>Rp{fmt(subtotal)}</span>
+                    </div>
+                )}
                 {tx.voucherCode && Number(tx.voucherDiscountAmount) > 0 && (
-                    <div className="flex justify-between text-slate-800 font-bold">
-                        <span>VOUCHER: {tx.voucherCode.toUpperCase()}</span>
+                    <div className="flex justify-between">
+                        <span>VOUCHER ({tx.voucherCode.toUpperCase()})</span>
                         <span>-Rp{fmt(Number(tx.voucherDiscountAmount))}</span>
                     </div>
                 )}
                 {(() => {
-                    const pkgDisc = 0; // Discount is now baked into billiardTotal per-slot
-                    const elements = [];
-
-                    const remainingDisc = totalDiscount - Number(tx.voucherDiscountAmount || 0) - pkgDisc;
-                    if (remainingDisc > 0) {
-                        elements.push(
-                            <div key="member-disc" className="flex justify-between text-slate-800 font-bold">
-                                <span>DISC {tx.member ? (useBirthdayDiscount ? 'BIRTHDAY' : (tx.member?.tier?.name || 'MEMBER').toUpperCase()) : 'PROMO'}</span>
-                                <span>-Rp{fmt(remainingDisc)}</span>
-                            </div>
-                        );
-                    }
-                    
-                    return elements;
+                    const remainingDisc = totalDiscount - Number(tx.voucherDiscountAmount || 0);
+                    if (remainingDisc <= 0) return null;
+                    return (
+                        <div className="flex justify-between">
+                            <span>DISC {tx.member ? (useBirthdayDiscount ? 'BIRTHDAY' : (tx.member?.tier?.name || 'MEMBER').toUpperCase()) : 'PROMO'}</span>
+                            <span>-Rp{fmt(remainingDisc)}</span>
+                        </div>
+                    );
                 })()}
                 {scAmount > 0 && (
                     <div className="flex justify-between">
-                        <span>SERVICE CHARGE ({Number(settings.serviceChargePercentage || 0)}%)</span>
+                        <span>SERVICE ({Number(settings.serviceChargePercentage || 0)}%)</span>
                         <span>Rp{fmt(scAmount)}</span>
                     </div>
                 )}
                 {taxAmount > 0 && (
                     <div className="flex justify-between">
-                        <span>PPN / VAT ({Number(settings.ppnPercentage || 0)}%)</span>
+                        <span>PPN ({Number(settings.ppnPercentage || 0)}%)</span>
                         <span>Rp{fmt(taxAmount)}</span>
                     </div>
                 )}
                 {rounding !== 0 && (
-                    <div className="flex justify-between italic text-slate-600">
-                        <span>PEMBULATAN NOMINAL</span>
+                    <div className="flex justify-between">
+                        <span>PEMBULATAN</span>
                         <span>Rp{fmt(rounding)}</span>
                     </div>
                 )}
 
-                <div className="dual-dashed-line border-b-2"></div>
-                <div className="flex justify-between text-[14px] font-black py-0.5">
-                    <span>GRAND TOTAL</span>
+                <div className="flex justify-between text-[13px] font-bold pt-0.5">
+                    <span>TOTAL</span>
                     <span>Rp{fmt(grandTotal)}</span>
                 </div>
-                {tx.voucherCode && Number(tx.voucherDiscountAmount) > 0 && (
-                    <div className="text-[9px] text-center italic text-slate-500 mt-1 mb-1 leading-tight">
-                        *Harga asli sebelum voucher: Rp{fmt(originalGrandTotal)}
-                    </div>
-                )}
-                <div className="dashed-line"></div>
             </div>
 
             {/* ── Payment Detail ── */}
-            <div className="text-[10px] font-bold mt-2 px-1">
-                <div className="space-y-0.5">
-                    <div className="flex justify-between items-center text-[10px]">
-                        <span>METODE PEMBAYARAN</span>
-                        <span className="font-black">
-                            {['MEMBER', 'MEMBERSHIP'].includes(method?.toUpperCase()) ? 'SALDO MEMBER (DEBET)' : method?.toUpperCase() || 'TUNAI'}
-                        </span>
+            <div className="text-[10px] space-y-0.5 mt-0.5">
+                {isTemporary ? (() => {
+                    const paidAmt = Math.round(Number(tx.paidAmount || 0));
+                    const remainAmt = Math.max(0, Math.round(grandTotal - paidAmt));
+                    if (paidAmt > 0 && remainAmt > 0) {
+                        return (
+                            <>
+                                <div className="flex justify-between">
+                                    <span>SUDAH DIBAYAR</span>
+                                    <span>Rp{fmt(paidAmt)}</span>
+                                </div>
+                                <div className="flex justify-between font-bold">
+                                    <span>SISA TAGIHAN</span>
+                                    <span>Rp{fmt(remainAmt)}</span>
+                                </div>
+                            </>
+                        );
+                    }
+                    return (
+                        <div className="flex justify-between font-bold">
+                            <span>STATUS</span>
+                            <span>{remainAmt === 0 && grandTotal > 0 ? 'LUNAS' : 'BELUM LUNAS'}</span>
+                        </div>
+                    );
+                })() : (
+                    <div className="flex justify-between">
+                        <span>BAYAR ({['MEMBER', 'MEMBERSHIP'].includes(method?.toUpperCase()) ? 'SALDO MEMBER' : method?.toUpperCase() || 'TUNAI'})</span>
+                        <span className="font-bold">Rp{fmt(grandTotal)}</span>
                     </div>
-                    {(() => {
-                        const paymentDetails = tx.paymentDetails || [];
-                        const totalTendered = paymentDetails.reduce((sum: number, p: any) => sum + Number(p.tenderedAmount || p.amount || 0), 0);
-                        const totalChange = paymentDetails.reduce((sum: number, p: any) => sum + Number(p.changeAmount || 0), 0);
-                        const isCash = method?.toUpperCase() === 'CASH' || method?.toUpperCase() === 'TUNAI';
-                        
-                        // Uang bayar dan kembalian hanya berlaku untuk transaksi tunai/cash
-                        if (isCash && totalTendered > 0 && totalChange > 0) {
-                            return (
-                                <>
-                                    <div className="flex justify-between items-center text-[10px] text-slate-800">
-                                        <span>UANG BAYAR</span>
-                                        <span className="font-bold">Rp{fmt(totalTendered)}</span>
-                                    </div>
-                                    <div className="flex justify-between items-center text-[10px] text-slate-800">
-                                        <span>KEMBALIAN</span>
-                                        <span className="font-bold">Rp{fmt(totalChange)}</span>
-                                    </div>
-                                </>
-                            );
-                        }
-                        return null;
-                    })()}
-                </div>
+                )}
+                {(() => {
+                    const paymentDetails = tx.paymentDetails || [];
+                    const totalTendered = paymentDetails.reduce((sum: number, p: any) => sum + Number(p.tenderedAmount || p.amount || 0), 0);
+                    const totalChange = paymentDetails.reduce((sum: number, p: any) => sum + Number(p.changeAmount || 0), 0);
+                    const isCash = method?.toUpperCase() === 'CASH' || method?.toUpperCase() === 'TUNAI';
 
-                {/* History of payments handled by backend sessionTotals if wanted, or transaction records */}
+                    if (isCash && totalTendered > 0 && totalChange > 0) {
+                        return (
+                            <>
+                                <div className="flex justify-between">
+                                    <span>TUNAI</span>
+                                    <span>Rp{fmt(totalTendered)}</span>
+                                </div>
+                                <div className="flex justify-between">
+                                    <span>KEMBALI</span>
+                                    <span>Rp{fmt(totalChange)}</span>
+                                </div>
+                            </>
+                        );
+                    }
+                    return null;
+                })()}
+
+                {/* Riwayat Pembayaran (hanya jika split / multi-bayar) */}
                 {tx.paymentDetails && tx.paymentDetails.length > 1 && (
-                    <div className="mt-2 space-y-1">
-                        <div className="dual-dashed-line"></div>
-                        <p className="text-center font-black text-[11px] mb-1">RIWAYAT PEMBAYARAN</p>
+                    <div className="pt-1 mt-1 border-t border-dashed border-black space-y-0.5">
+                        <p className="text-center font-bold text-[9px]">RINCIAN PEMBAYARAN</p>
                         {tx.paymentDetails.map((p: any, idx: number) => {
-                            const isSelf = p.selfService || isSelfService || (p.method || '').toUpperCase().includes('QRIS') || (p.note || '').toLowerCase().includes('qris') || (p.note || '').toLowerCase().includes('self-service');
-                            const rawMethod = (p.method || '').toUpperCase();
-                            const channel = isSelf ? 'QRIS MANDIRI' : (rawMethod.includes('CASH') || rawMethod.includes('TUNAI') ? 'KASIR TUNAI' : `KASIR ${rawMethod}`);
-                            const noteSuffix = p.note && !p.note.includes('Auto-Lunas') ? ` · ${p.note}` : '';
-
+                            const rawMethod = (p.method || 'TUNAI').toUpperCase();
                             return (
                                 <div key={idx} className="flex justify-between text-[9px]">
-                                    <span className="truncate pr-2">
-                                        {new Date(p.timestamp || tx.updatedAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }).replace(':', '.')}
-                                        {' '}[{channel}]{p.payer ? ` - ${p.payer.toUpperCase()}` : ''}{noteSuffix}
+                                    <span className="truncate pr-1">
+                                        {new Date(p.timestamp || tx.updatedAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }).replace(':', '.')} {rawMethod}
                                     </span>
-                                    <span className="font-black shrink-0">Rp{fmt(p.amount)}</span>
+                                    <span className="shrink-0 font-bold">Rp{fmt(p.amount)}</span>
                                 </div>
                             );
                         })}
                     </div>
                 )}
 
+                {/* Info Member (ringkas) */}
                 {tx.member && (() => {
-                    // Extract member paid / deducted amount for this transaction
                     let memberPaidAmount = 0;
                     if (Array.isArray(tx.payments) && tx.payments.length > 0) {
-                        const memPayments = tx.payments.filter((p: any) => 
+                        const memPayments = tx.payments.filter((p: any) =>
                             ['MEMBER', 'MEMBERSHIP'].includes((p.paymentMethod || p.method || '').toUpperCase())
                         );
-                        if (memPayments.length > 0) {
-                            memberPaidAmount += memPayments.reduce((s: number, p: any) => s + Number(p.totalPaid ?? p.amount ?? 0), 0);
-                        }
+                        memberPaidAmount += memPayments.reduce((s: number, p: any) => s + Number(p.totalPaid ?? p.amount ?? 0), 0);
                     }
-                    if (memberPaidAmount === 0 && tx.paymentDetails) {
-                        const details = Array.isArray(tx.paymentDetails) ? tx.paymentDetails : [tx.paymentDetails];
-                        const memDetails = details.filter((p: any) => 
-                            ['MEMBER', 'MEMBERSHIP'].includes((p.method || p.paymentMethod || '').toUpperCase())
-                        );
-                        if (memDetails.length > 0) {
-                            memberPaidAmount += memDetails.reduce((s: number, p: any) => s + Number(p.amount ?? p.totalPaid ?? 0), 0);
-                        }
-                    }
-                    if (memberPaidAmount === 0) {
-                        const isMemMethod = ['MEMBER', 'MEMBERSHIP'].includes((method || tx.paymentMethod || '').toUpperCase());
-                        if (isMemMethod && (tx.status === 'PAID' || Number(tx.paidAmount || 0) > 0)) {
-                            memberPaidAmount = Number(tx.paidAmount || grandTotal || 0);
-                        }
-                    }
-
                     const currentBal = Number(tx.member.balance || 0);
-                    const initialBalance = currentBal + memberPaidAmount;
-                    const remainingBalance = currentBal;
-
-                    const rate = Number(settings?.royaltyPointsPerAmount) || 50000;
-                    const earned = Math.floor(grandTotal / rate);
-
                     return (
-                        <div className="mt-2 pt-2 border-t border-slate-300 border-dashed">
-                            <div className="flex justify-between font-black text-[11px] mb-0.5">
-                                <span>SALDO AWAL Rp</span>
-                                <span>Rp{fmt(initialBalance)}</span>
-                            </div>
+                        <div className="pt-1 mt-1 border-t border-dashed border-black text-[9px] space-y-0.5">
                             {memberPaidAmount > 0 && (
-                                <div className="flex justify-between font-bold text-[10px] text-slate-700 mb-0.5">
-                                    <span>PEMAKAIAN SALDO</span>
+                                <div className="flex justify-between">
+                                    <span>DEBET SALDO</span>
                                     <span>-Rp{fmt(memberPaidAmount)}</span>
                                 </div>
                             )}
-                            <div className="flex justify-between font-black text-[11px] mb-0.5">
-                                <span>SISA SALDO Rp</span>
-                                <span>Rp{fmt(remainingBalance)}</span>
+                            <div className="flex justify-between font-bold">
+                                <span>SISA SALDO</span>
+                                <span>Rp{fmt(currentBal)}</span>
                             </div>
-                            <div className="flex justify-between font-black text-[11px] mb-0.5">
-                                <span>SISA POIN REWARD</span>
+                            <div className="flex justify-between">
+                                <span>POIN REWARD</span>
                                 <span>{fmt(tx.member.points || 0)} Pts</span>
                             </div>
-                            {earned > 0 && tx.status === 'PAID' && (
-                                <div className="flex justify-between font-bold text-[9px] text-slate-800 italic">
-                                    <span>(+ Poin Transaksi Ini)</span>
-                                    <span>{earned} Pts</span>
-                                </div>
-                            )}
-                            {tx.member.tier?.name && (
-                                <p className="text-[9px] text-right opacity-80 tracking-widest font-black uppercase mt-1">
-                                    {tx.member.tier.name} • {tx.member.memberCode}
-                                </p>
-                            )}
                         </div>
                     );
                 })()}
             </div>
 
-            {/* ── Security QR & Footer Branding ── */}
-            <div className="text-center text-[11px] mt-4 space-y-2">
-                <div className="flex flex-col items-center gap-1 mb-2">
-                    <div className="bg-white p-1 border border-slate-200">
-                        <QRCodeSVG
-                            value={isTemporary ?
-                                `⚠️ NOTA SEMENTARA ⚠️\n` +
-                                `===========================\n` +
-                                `BUKAN BUKTI BAYAR SAH\n` +
-                                `---------------------------\n` +
-                                `🧾 INV  : ${tx.invoiceNumber}\n` +
-                                `📅 TGL  : ${tDate} ${tTime}\n` +
-                                `🎱 MEJA : ${(tx.table?.tableName || tx.cafeTable?.tableName || '-').toUpperCase()}\n` +
-                                `👤 CUST : ${(tx.customerName || '-').toUpperCase()}\n` +
-                                `🤵 WAITERS : ${displayWaiter}\n` +
-                                `---------------------------\n` +
-                                `⏱ START : ${formatTime(startTime)}\n` +
-                                `⏱ END   : ${formatTime(endTime)}\n` +
-                                `⌛ DUR   : ${displayDuration}\n` +
-                                `---------------------------\n` +
-                                `🍔 ITEMS:\n` +
-                                `${itemsDetailStr}\n` +
-                                `💰 TOTAL : Rp${fmt(grandTotal)}\n` +
-                                `👤 KASIR : ${displayCashier}\n` +
-                                `---------------------------\n` +
-                                `Transaksi ini belum diselesaikan di sistem.\n` +
-                                `===========================` :
-                                `💎 ${bizName} 💎\n` +
-                                `===========================\n` +
-                                `🧾 INV  : ${tx.invoiceNumber}\n` +
-                                `📅 TGL  : ${tDate} ${tTime}\n` +
-                                `🎱 MEJA : ${(tx.table?.tableName || tx.cafeTable?.tableName || '-').toUpperCase()}\n` +
-                                `👤 CUST : ${(tx.customerName || '-').toUpperCase()}\n` +
-                                `🤵 WAITERS : ${displayWaiter}\n` +
-                                `---------------------------\n` +
-                                `⏱ START : ${formatTime(startTime)}\n` +
-                                `⏱ END   : ${formatTime(endTime)}\n` +
-                                `⌛ DUR   : ${displayDuration}\n` +
-                                `---------------------------\n` +
-                                `🍔 ITEMS:\n` +
-                                `${itemsDetailStr}\n` +
-                                `💰 TOTAL : Rp${fmt(grandTotal)}\n` +
-                                `👤 KASIR : ${displayCashier}\n` +
-                                `---------------------------\n` +
-                                `✅ VALIDATED BY SYSTEM\n` +
-                                `🛡 SECURE TRANSACTION\n` +
-                                `===========================`}
-                            size={pWidth === 58 ? 120 : 160}
-                            level="M"
-                            includeMargin={true}
-                        />
+            <div className="dashed-line"></div>
+
+            {/* ── Bounce-Back Promo (jika ada) ── */}
+            {tx.generatedBounceBackCode && (() => {
+                let bCode = tx.generatedBounceBackCode;
+                let bExpiry = 'H+14';
+                if (bCode.includes('|')) {
+                    const parts = bCode.split('|');
+                    bCode = parts[0];
+                    bExpiry = parts[2] || 'H+14';
+                }
+                return (
+                    <div className="text-center text-[10px] py-1 border-b border-dashed border-black">
+                        <p className="font-bold">PROMO VOUCHER: {bCode}</p>
+                        <p className="text-[9px]">Berlaku s/d {bExpiry} • Tunjukkan ke kasir</p>
                     </div>
-                    <p className="text-[9px] font-black uppercase tracking-tight leading-snug text-black mt-1">
-                        {isTemporary ? "⚠️ NOTA SEMENTARA - BUKAN BUKTI BAYAR SAH ⚠️" : "SCAN QR UNTUK VERIFIKASI KEASLIAN NOTA"}
+                );
+            })()}
+
+            {/* ── QR Verifikasi Ringkas & Footer Standar Printer ── */}
+            <div className="text-center pt-1 space-y-1">
+                <div className="flex flex-col items-center">
+                    <QRCodeSVG
+                        value={`${isTemporary ? 'NOTA SEMENTARA' : bizName}\nINV:${tx.invoiceNumber}\nTGL:${tDate} ${tTime}\nMEJA:${tableNameStr}\nCUST:${custNameStr}\nTOTAL:Rp${fmt(grandTotal)}\nSTATUS:${isTemporary ? 'UNPAID' : 'LUNAS'}`}
+                        size={pWidth === 58 ? 82 : 94}
+                        level="M"
+                        includeMargin={false}
+                    />
+                    <p className="text-[9px] font-bold uppercase mt-1">
+                        {isTemporary ? 'NOTA SEMENTARA - BUKAN BUKTI BAYAR' : 'SCAN VERIFIKASI NOTA'}
                     </p>
                 </div>
 
-                {tx.generatedBounceBackCode && (() => {
-                    let bCode = tx.generatedBounceBackCode;
-                    let bMinTx = 0;
-                    let bExpiry = 'H+14';
-                    let bName = 'HADIAH SPESIAL Anda!';
-                    let bInstruction = '';
-                    
-                    if (bCode.includes('|')) {
-                        const parts = bCode.split('|');
-                        bCode = parts[0];
-                        bMinTx = Number(parts[1]);
-                        bExpiry = parts[2];
-                        if (parts.length > 3) bName = parts[3];
-                        if (parts.length > 4) bInstruction = parts[4];
-                    }
-                    return (
-                        <div className="my-3 border-y border-dashed border-black py-2 text-black">
-                            <p className="font-black text-[12px] uppercase mb-1">*** BOUNCE-BACK PROMO ***</p>
-                            <p className="font-bold text-[10px] leading-snug mb-1">
-                                Bawa struk ini pada kunjungan berikutnya<br/>untuk menikmati HADIAH SPESIAL Anda!
-                            </p>
-                            <p className="font-black text-[12px] mt-1">Kode Klaim: {bCode}</p>
-                            {bInstruction ? (
-                                <p className="font-bold text-[9px] italic">(Tunjukkan ke kasir <span className="uppercase text-black font-black">{bInstruction}</span>)</p>
-                            ) : (
-                                <p className="font-bold text-[9px] italic">(Tunjukkan ke kasir)</p>
-                            )}
-                            <p className="font-bold text-[9px] italic">(Berlaku s/d {bExpiry})</p>
-                            {bMinTx > 0 && (
-                                <p className="font-bold text-[9px] italic mt-0.5">(Min. Transaksi Rp {fmt(bMinTx)})</p>
-                            )}
-                        </div>
-                    );
-                })()}
-
-                <p className="font-black text-[11px] leading-snug text-black mt-2 mb-2 uppercase">
+                <p className="font-bold text-[10px] uppercase leading-tight pt-0.5">
                     {settings.invoiceFooterNote || 'TERIMA KASIH ATAS KUNJUNGAN ANDA'}
                 </p>
 
-                <div className="mt-2 pt-2 border-t border-dashed border-black text-black space-y-1">
-                    <p className="text-[9px] font-black tracking-[0.12em] leading-snug uppercase text-black">
-                        VOC BILLIARD &amp; CAFE SYSTEM
-                    </p>
-                    <p className="text-[10px] font-black tracking-wide leading-snug uppercase text-black">
-                        POWERED BY VOC BILLIARD &amp; CAFE
-                    </p>
-                    <p className="text-[9px] font-bold leading-snug uppercase text-black">
-                        Solusi Manajemen Station Terintegrasi IoT<br />
-                        Automasi Meja • Billing Real-time • AI Analytics
-                    </p>
-                    <p className="text-[9px] font-black leading-snug uppercase text-black pt-0.5">
-                        Info Kerjasama:<br />
-                        IG: @voc_billiard_management<br />
-                        WA: 08-9999-64538
-                    </p>
+                <div className="pt-1 border-t border-dashed border-black text-[9px] leading-tight">
+                    <p className="font-bold">POWERED BY VOC BILLIARD SYSTEM</p>
+                    <p>IG: @voc_billiard_management</p>
+                    <p>WA: 08-9999-64538</p>
                 </div>
             </div>
         </div>

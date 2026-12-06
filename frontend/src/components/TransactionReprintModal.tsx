@@ -108,7 +108,7 @@ const TransactionReprintModal: React.FC<TransactionReprintModalProps> = ({ isOpe
                 @media print {
                     /* === @page: Beri margin atas/bawah agar ada ruang di kertas A4 === */
                     @page { 
-                        margin: 10mm auto; 
+                        margin: 2mm auto; 
                         size: 80mm auto;
                     }
                     
@@ -147,9 +147,9 @@ const TransactionReprintModal: React.FC<TransactionReprintModalProps> = ({ isOpe
 
                     /* === .receipt-container: di tengah dengan margin auto === */
                     .receipt-container {
-                        width: 76mm !important;
-                        max-width: 76mm !important;
-                        padding: 5mm 2mm 5mm 2mm !important;
+                        width: 72mm !important;
+                        max-width: 72mm !important;
+                        padding: 1mm 1.5mm 3mm 1.5mm !important;
                         margin: 0 auto !important;
                         border: none !important;
                         /* Thermal printer = continuous roll, TIDAK BOLEH ada page break */
