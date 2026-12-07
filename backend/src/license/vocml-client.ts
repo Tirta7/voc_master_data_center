@@ -282,9 +282,8 @@ export async function claimVoucher({ serverUrl, product, machineId, code, apiKey
 
 /**
  * Rekonsiliasi kuota sesi/trial antara data server VOCML dan pemakaian lokal.
- * - Mendukung pembelian kuota parsial (misal sisa 2 + beli 5 => 0/7)
- * - Saat kuota habis (misal 23/23) lalu beli 5 sesi, hasilnya 0/5 (bukan 0/28)
- * - Tahan terhadap server VOCML yang mengakumulasi quota (23 -> 28) maupun yang mereset quota (23 -> 5)
+ * Server VOCML adalah sumber kebenaran utama (sudah melacak consume & reset siklus saat top-up).
+ * Pemakaian lokal hanya dipertahankan jika masih di siklus server yang sama (misal saat offline sementara).
  */
 export function reconcileTrialQuota(serverTrial: any, localTrial: any) {
   if (!serverTrial) return localTrial || null;
@@ -310,30 +309,10 @@ export function reconcileTrialQuota(serverTrial: any, localTrial: any) {
 
   const prevServerQuota = Number(localTrial.serverQuota ?? localTrial.quota ?? 0);
   const prevServerUsed = Number(localTrial.serverUsed ?? 0);
-  const localQuota = Math.max(0, Number(localTrial.quota || 0));
-  const localUsed = Math.max(0, Number(localTrial.used || 0));
-  const localRemaining =
-    typeof localTrial.remaining === 'number'
-      ? Math.max(0, localTrial.remaining)
-      : Math.max(0, localQuota - localUsed);
 
-  // Kasus 1: Server kuota bertambah (top-up parsial / pembelian paket kuota baru, misal 23 -> 28)
-  if (sQuota > prevServerQuota) {
-    const addedQuota = sQuota - prevServerQuota;
-    const newCycleQuota = localRemaining + addedQuota;
-    return {
-      ...serverTrial,
-      quota: newCycleQuota,
-      used: 0,
-      remaining: newCycleQuota,
-      serverQuota: sQuota,
-      serverUsed: sUsed,
-    };
-  }
-
-  // Kasus 2: Server kuota di-reset / dikoreksi turun (misal 23 -> 5),
-  // ATAU server secara eksplisit mereset pemakaian (sUsed < prevServerUsed, misal 1/5 lalu top-up +1 menjadi 0/5)
-  if (sQuota < prevServerQuota || sUsed < prevServerUsed) {
+  // Jika terjadi top-up / perubahan kuota / reset siklus di server VOCML:
+  // Gunakan langsung angka resmi dari server VOCML (sumber kebenaran)
+  if (sQuota !== prevServerQuota || sUsed < prevServerUsed) {
     return {
       ...serverTrial,
       quota: sQuota,
@@ -344,16 +323,16 @@ export function reconcileTrialQuota(serverTrial: any, localTrial: any) {
     };
   }
 
-  // Kasus 3: Server kuota sama (tidak ada top-up baru) -> pertahankan pemakaian lokal
-  const serverUsedDelta = Math.max(0, sUsed - prevServerUsed);
-  const nextUsed = Math.min(localQuota, localUsed + serverUsedDelta);
-  const nextRemaining = Math.max(0, localQuota - nextUsed);
+  // Siklus sama (tidak ada top-up baru): sinkronkan dengan nilai used tertinggi (tahan offline)
+  const localUsed = Math.max(0, Number(localTrial.used || 0));
+  const effectiveUsed = Math.min(sQuota, Math.max(localUsed, sUsed));
+  const effectiveRemaining = Math.max(0, sQuota - effectiveUsed);
 
   return {
     ...serverTrial,
-    quota: localQuota,
-    used: nextUsed,
-    remaining: nextRemaining,
+    quota: sQuota,
+    used: effectiveUsed,
+    remaining: effectiveRemaining,
     serverQuota: sQuota,
     serverUsed: Math.max(prevServerUsed, sUsed),
   };

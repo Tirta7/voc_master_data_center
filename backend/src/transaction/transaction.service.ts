@@ -264,9 +264,19 @@ export class TransactionService {
             'orderItems.menuItem.category',
             'table',
             'payments',
+            'payments.createdBy',
+            'payments.createdBy.role',
             'openedBy',
+            'openedBy.role',
             'commissionUser',
+            'commissionUser.role',
             'createdBy',
+            'createdBy.role',
+            'paidBy',
+            'paidBy.role',
+            'shift',
+            'shift.user',
+            'shift.user.role',
             'member',
             'member.tier',
           ]
@@ -366,8 +376,15 @@ export class TransactionService {
    */
   private stripStaffSecrets<T extends Record<string, any>>(tx: T): T {
     if (!tx) return tx;
-    for (const key of ['openedBy', 'createdBy', 'commissionUser', 'paidBy']) {
-      const u = (tx as any)[key];
+    const targets = [
+      (tx as any).openedBy,
+      (tx as any).createdBy,
+      (tx as any).commissionUser,
+      (tx as any).paidBy,
+      (tx as any).shift?.user,
+      ...((Array.isArray((tx as any).payments) ? (tx as any).payments : []).map((p: any) => p?.createdBy)),
+    ];
+    for (const u of targets) {
       if (u && typeof u === 'object') {
         delete u.password;
         delete u.pin;
@@ -1439,10 +1456,18 @@ export class TransactionService {
         'orderItems.menuItem.category',
         'payments',
         'payments.createdBy',
+        'payments.createdBy.role',
         'openedBy',
+        'openedBy.role',
         'commissionUser',
+        'commissionUser.role',
         'createdBy',
+        'createdBy.role',
         'paidBy',
+        'paidBy.role',
+        'shift',
+        'shift.user',
+        'shift.user.role',
         'member',
         'member.tier',
       ],

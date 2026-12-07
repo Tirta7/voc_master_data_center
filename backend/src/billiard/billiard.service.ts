@@ -1826,6 +1826,7 @@ export class BilliardService implements OnModuleInit {
     idempotencyKey?: string,
     voucherCode?: string,
     existingTransactionId?: number,
+    preferredSessionSecret?: string,
   ) {
     // ── IDEMPOTENCY: check cache ───────────────────────────────────
     if (idempotencyKey) {
@@ -1983,7 +1984,7 @@ export class BilliardService implements OnModuleInit {
       (table as any).customerAtCashierTxId = null;
       (table as any).customerAtCashierTime = null;
       table.activationPin = null; // Invalidate PIN saat sesi mulai berjalan
-      table.activeSessionSecret = this.generateSessionSecret(); // Kunci sesi aktif untuk HP pemilik
+      table.activeSessionSecret = preferredSessionSecret || this.generateSessionSecret(); // Kunci sesi aktif untuk HP pemilik (pertahankan secret self-service jika ada)
       table.isLightOn = true;
       table.sessionType = type;
       table.startTime = new Date();
@@ -2051,6 +2052,7 @@ export class BilliardService implements OnModuleInit {
         if (transaction) {
           this.logger.log(`[startSession] Menggunakan existingTransactionId #${existingTransactionId} (Customer: ${transaction.customerName}, Status: ${transaction.status})`);
           const secretFromTx =
+            preferredSessionSecret ||
             (transaction.billingDetails as any)?.sessionSecret ||
             (Array.isArray(transaction.paymentDetails)
               ? transaction.paymentDetails.find((p: any) => p?.sessionSecret)?.sessionSecret

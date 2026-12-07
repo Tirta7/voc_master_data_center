@@ -573,6 +573,7 @@ export class WebhookService {
               undefined,
               undefined,
               matchedTx.id,
+              selfServiceDetails.sessionSecret,
             );
 
             startedTable = await this.tableRepository.findOne({
@@ -642,16 +643,21 @@ export class WebhookService {
           sessionSecret: startedTable?.activeSessionSecret || selfMeta?.sessionSecret,
         });
 
-        // Layar CFD: Tampilkan animasi centang hijau besar + putar audio konfirmasi
-        this.eventsGateway.server.emit('cfd_payment_success', socketPayload);
+        const isSelfServicePayment = Boolean(selfMeta || selfCafeMeta || selfExtendMeta || selfBillMeta);
 
-        // Update state display CFD agar sinkron
-        this.eventsGateway.server.emit('billing_payment_state', {
-          ...socketPayload,
-          remaining: socketPayload.remaining,
-          paidAmount: socketPayload.paidAmount,
-          status: socketPayload.status,
-        });
+        // Layar CFD (depan kasir): HANYA tampilkan animasi pembayaran berhasil jika pembayaran dilakukan di kasir,
+        // BUKAN pembayaran self-service QRIS mandiri dari HP customer di meja.
+        if (!isSelfServicePayment) {
+          this.eventsGateway.server.emit('cfd_payment_success', socketPayload);
+
+          // Update state display CFD agar sinkron
+          this.eventsGateway.server.emit('billing_payment_state', {
+            ...socketPayload,
+            remaining: socketPayload.remaining,
+            paidAmount: socketPayload.paidAmount,
+            status: socketPayload.status,
+          });
+        }
       } catch (err: any) {
         this.logger.error(`Failed to emit socket events: ${err?.message || err}`);
       }

@@ -163,6 +163,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             
             if (storedUser && token) {
                 const parsedUser = JSON.parse(storedUser);
+                if (typeof document !== 'undefined') {
+                    document.cookie = 'voc_staff_session=1; path=/; max-age=86400; SameSite=Lax';
+                }
                 axios.defaults.headers.common['Authorization'] = `Bearer ${token}`;
 
                 // Set socket query for reconnection
@@ -364,6 +367,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const login = async (token: string, userData: User) => {
         localStorage.setItem('token', token);
         localStorage.setItem('user', JSON.stringify(userData));
+        if (typeof document !== 'undefined') {
+            document.cookie = 'voc_staff_session=1; path=/; max-age=86400; SameSite=Lax';
+            document.cookie = 'voc_customer_mode=; path=/; max-age=0; SameSite=Lax';
+        }
         axios.defaults.headers.common['Authorization'] = `Bearer ${token}`;
 
         // Update socket query
@@ -404,6 +411,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         localStorage.removeItem('token');
         localStorage.removeItem('user');
+        if (typeof document !== 'undefined') {
+            document.cookie = 'voc_staff_session=; path=/; max-age=0; SameSite=Lax';
+        }
         delete axios.defaults.headers.common['Authorization'];
         setPendingAccessData(null);
         sessionStorage.removeItem('pendingCheckoutQr');

@@ -832,29 +832,58 @@ export default function Dashboard() {
 
         {/* COMPACT FILTER & SORT BAR */}
         <div className="mb-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="bg-white p-2.5 md:p-3 rounded-2xl shadow-sm border border-slate-100/60 flex flex-wrap gap-2 md:gap-3 items-center w-full md:max-w-fit">
-            {[
-              { id: 'ALL', label: t('common.all'), icon: <LayoutGrid className="w-4 h-4" />, color: 'bg-indigo-600 text-white', activeRing: 'ring-indigo-500/50' },
-              { id: 'ACTIVE', label: t('billiard.occupied'), icon: <Flame className="w-4 h-4" />, color: 'bg-orange-500 text-white', activeRing: 'ring-orange-500/50' },
-              { id: 'AVAILABLE', label: t('billiard.available'), icon: <Sparkles className="w-4 h-4" />, color: 'bg-emerald-500 text-white', activeRing: 'ring-emerald-500/50' },
-              { id: 'ISSUE', label: 'Offline', icon: <Wrench className="w-4 h-4" />, color: 'bg-slate-600 text-white', activeRing: 'ring-slate-500/50' }
-            ].map(filter => (
-              <button
-                key={filter.id}
-                onClick={() => setFilterStatus(filter.id)}
-                className={`flex items-center gap-2 px-4 py-2.5 rounded-xl transition-all active:scale-95 flex-1 md:flex-none justify-center
-                  ${filterStatus === filter.id 
-                    ? filter.color + ' shadow-md ring-2 ring-offset-2 ' + filter.activeRing 
-                    : 'bg-slate-50 text-slate-500 hover:bg-slate-100 hover:text-slate-700 border border-slate-200/60'}
-                `}
-              >
-                {filter.icon}
-                <span className={`text-[10px] md:text-xs font-bold uppercase tracking-wider ${filterStatus === filter.id ? 'text-white' : ''}`}>
-                  {filter.label}
-                </span>
-              </button>
-            ))}
-          </div>
+          {(() => {
+            const visibleScope = isRestrictedRole
+              ? tables.filter((tbl) =>
+                  waiterAssignments.some((a: any) => a.type === 'BILLIARD' && Number(a.id) === Number(tbl.id))
+                )
+              : tables;
+            const counts: Record<string, number> = {
+              ALL: visibleScope.length,
+              ACTIVE: visibleScope.filter(
+                (tbl) =>
+                  tbl.status === TableStatus.IN_USE ||
+                  tbl.status === TableStatus.WARNING ||
+                  tbl.status === TableStatus.WAITING_PAYMENT
+              ).length,
+              AVAILABLE: visibleScope.filter((tbl) => tbl.status === TableStatus.AVAILABLE).length,
+              ISSUE: visibleScope.filter((tbl) => tbl.status === TableStatus.MAINTENANCE || tbl.isOffline).length,
+            };
+
+            return (
+              <div className="bg-white p-2.5 md:p-3 rounded-2xl shadow-sm border border-slate-100/60 flex flex-wrap gap-2 md:gap-3 items-center w-full md:max-w-fit">
+                {[
+                  { id: 'ALL', label: t('common.all'), icon: <LayoutGrid className="w-4 h-4" />, color: 'bg-indigo-600 text-white', activeRing: 'ring-indigo-500/50' },
+                  { id: 'ACTIVE', label: t('billiard.occupied'), icon: <Flame className="w-4 h-4" />, color: 'bg-orange-500 text-white', activeRing: 'ring-orange-500/50' },
+                  { id: 'AVAILABLE', label: t('billiard.available'), icon: <Sparkles className="w-4 h-4" />, color: 'bg-emerald-500 text-white', activeRing: 'ring-emerald-500/50' },
+                  { id: 'ISSUE', label: 'Offline', icon: <Wrench className="w-4 h-4" />, color: 'bg-slate-600 text-white', activeRing: 'ring-slate-500/50' }
+                ].map(filter => {
+                  const isActive = filterStatus === filter.id;
+                  return (
+                    <button
+                      key={filter.id}
+                      onClick={() => setFilterStatus(filter.id)}
+                      className={`flex items-center gap-2 px-3.5 py-2 rounded-xl transition-all active:scale-95 flex-1 md:flex-none justify-center
+                        ${isActive
+                          ? filter.color + ' shadow-md ring-2 ring-offset-2 ' + filter.activeRing
+                          : 'bg-slate-50 text-slate-500 hover:bg-slate-100 hover:text-slate-700 border border-slate-200/60'}
+                      `}
+                    >
+                      {filter.icon}
+                      <span className={`text-[10px] md:text-xs font-bold uppercase tracking-wider ${isActive ? 'text-white' : ''}`}>
+                        {filter.label}
+                      </span>
+                      <span className={`text-[10px] font-black px-1.5 py-0.5 rounded-md tabular-nums leading-none ${
+                        isActive ? 'bg-white/20 text-white' : 'bg-slate-200/80 text-slate-600'
+                      }`}>
+                        {counts[filter.id] ?? 0}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })()}
 
           <div className="bg-white p-2 md:p-2.5 rounded-2xl shadow-sm border border-slate-100/60 flex items-center gap-3 w-full md:max-w-fit shrink-0">
             <div className="flex items-center gap-2 px-3 py-1 bg-slate-50 rounded-xl w-full">

@@ -4,15 +4,83 @@ import type { NextRequest } from 'next/server';
 // Route yang SELALU boleh diakses (bypass license check)
 const PUBLIC_PATHS = ['/activate', '/play', '/self-service', '/_next', '/favicon', '/manifest', '/api', '/icons', '/promos', '/sounds'];
 
+// Route yang diizinkan untuk mode customer (QR meja)
+const CUSTOMER_ALLOWED_PATHS = ['/play', '/self-service', '/_next', '/favicon', '/manifest', '/api', '/icons', '/promos', '/sounds'];
+
+// Subdomain khusus customer (misal play.domain.com, meja.domain.com, order.domain.com, qr.domain.com)
+const CUSTOMER_SUBDOMAIN_PREFIXES = ['play.', 'meja.', 'order.', 'qr.'];
+
 // Ekstensi file statis yang TIDAK boleh diintersep (gambar, font, audio)
 const STATIC_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.mp3', '.mp4', '.woff', '.woff2', '.ttf'];
 
 export async function middleware(request: NextRequest) {
-  const { pathname } = request.nextUrl;
+  const { pathname, searchParams } = request.nextUrl;
+  const host = (request.headers.get('host') || '').toLowerCase();
 
-  // Bypass untuk static files, api routes, dan halaman aktivasi itu sendiri
-  if (PUBLIC_PATHS.some(p => pathname.startsWith(p)) || 
-      STATIC_EXTENSIONS.some(ext => pathname.endsWith(ext))) {
+  // Lewati file statis & API internal
+  if (
+    pathname.startsWith('/_next') ||
+    pathname.startsWith('/api') ||
+    pathname.startsWith('/favicon') ||
+    pathname.startsWith('/manifest') ||
+    pathname.startsWith('/icons') ||
+    pathname.startsWith('/promos') ||
+    pathname.startsWith('/sounds') ||
+    STATIC_EXTENSIONS.some(ext => pathname.endsWith(ext))
+  ) {
+    return NextResponse.next();
+  }
+
+  const configuredCustomerHost = (process.env.NEXT_PUBLIC_CUSTOMER_HOST || '').toLowerCase().trim();
+  const isCustomerSubdomain =
+    CUSTOMER_SUBDOMAIN_PREFIXES.some(prefix => host.startsWith(prefix)) ||
+    (configuredCustomerHost.length > 0 && host === configuredCustomerHost);
+
+  const isCustomerPath = CUSTOMER_ALLOWED_PATHS.some(p => pathname === p || pathname.startsWith(`${p}/`));
+  const hasStaffSession = request.cookies.get('voc_staff_session')?.value === '1';
+  const isCustomerMode = request.cookies.get('voc_customer_mode')?.value === '1';
+
+  // 🛡️ OPSI 1: Jika diakses dari subdomain khusus customer (play.*, meja.*, order.*, qr.*)
+  // KUNCI TOTAL: customer tidak bisa membuka /, /login, /admin, /billing (termasuk di Incognito)
+  if (isCustomerSubdomain && !isCustomerPath) {
+    const url = request.nextUrl.clone();
+    url.pathname = '/play';
+    url.search = '';
+    return NextResponse.redirect(url);
+  }
+
+  // 🛡️ Pembuka darurat khusus staf pada domain utama: /login?staff=1
+  if (!isCustomerSubdomain && pathname === '/login' && searchParams.get('staff') === '1') {
+    const cleanUrl = request.nextUrl.clone();
+    cleanUrl.searchParams.delete('staff');
+    const res = NextResponse.redirect(cleanUrl);
+    res.cookies.delete('voc_customer_mode');
+    return res;
+  }
+
+  // 🛡️ OPSI 3: Jika browser pengunjung (bukan staf yang login) membuka halaman QR meja (/play/tb_... atau /self-service/tb_...),
+  // tandai browser sebagai Customer Mode agar jika mereka menghapus path di address bar tidak bisa masuk ke halaman login/admin
+  if ((pathname.startsWith('/play/') || pathname.startsWith('/self-service/')) && !hasStaffSession) {
+    const res = NextResponse.next();
+    res.cookies.set('voc_customer_mode', '1', {
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 60 * 60 * 24, // 24 jam
+    });
+    return res;
+  }
+
+  // Jika pengunjung berstatus Customer Mode mencoba menghapus /play/... untuk membuka /, /login, /admin, dll -> arahkan ke /play
+  if (isCustomerMode && !hasStaffSession && !isCustomerPath) {
+    const url = request.nextUrl.clone();
+    url.pathname = '/play';
+    url.search = '';
+    return NextResponse.redirect(url);
+  }
+
+  // Bypass license check untuk public paths
+  if (PUBLIC_PATHS.some(p => pathname === p || pathname.startsWith(`${p}/`))) {
     return NextResponse.next();
   }
 

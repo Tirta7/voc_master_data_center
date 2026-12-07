@@ -264,15 +264,58 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
         (Array.isArray(tx.billingDetails) && tx.billingDetails.some((b: any) => b?.selfService))
     );
 
-    // Determine cashier: Priority to prop (active shift), then transaction data, then settings
+    // Deteksi Kasir & Waiter secara dinamis berdasarkan role akun masing-masing (tanpa hardcode)
+    const getRoleName = (u: any) => String(u?.role?.name || u?.role || '').toUpperCase();
+    const isWaiterRole = (u: any) => {
+        const r = getRoleName(u);
+        return r.includes('WAITER') || r.includes('SERVER') || r.includes('PELAYAN');
+    };
+    const isCashierRole = (u: any) => {
+        const r = getRoleName(u);
+        return r.includes('KASIR') || r.includes('CASHIER') || r.includes('ADMIN') || r.includes('MANAGER') || r.includes('OWNER');
+    };
+
+    const latestPaymentUser = Array.isArray(tx.payments) && tx.payments.length > 0
+        ? tx.payments[tx.payments.length - 1]?.createdBy
+        : null;
+    const shiftUser = tx.shift?.user || null;
+
+    // 1. Cari akun Kasir: prioritaskan prop cashierName -> paidBy -> payment.createdBy -> shift.user -> user ber-role kasir/non-waiter
+    const cashierCandidates = [
+        tx.paidBy,
+        latestPaymentUser,
+        shiftUser,
+        tx.createdBy,
+        tx.openedBy,
+        tx.commissionUser,
+    ].filter((u: any) => u && u.name);
+
+    const resolvedCashierUser =
+        cashierCandidates.find((u: any) => isCashierRole(u)) ||
+        cashierCandidates.find((u: any) => !isWaiterRole(u)) ||
+        cashierCandidates[0] ||
+        null;
+
     const displayCashier = isSelfService
         ? 'SISTEM QRIS'
-        : (cashierName || tx.createdBy?.name || settings.posWaitName || 'ADMIN').toUpperCase();
-    // Waiter = akun yang melayani / pemilik komisi. Urutan sama dengan layar display:
-    // pemilik komisi → akun pembuka transaksi → pembuat transaksi. 'SYSTEM' hanya bila semuanya kosong.
+        : (cashierName || resolvedCashierUser?.name || settings.posWaitName || 'ADMIN').toUpperCase();
+
+    // 2. Cari akun Waiter: prioritaskan user yang benar-benar ber-role WAITER, lalu commissionUser/openedBy yang bukan kasir
+    const waiterCandidates = [
+        tx.commissionUser,
+        tx.openedBy,
+        tx.createdBy,
+    ].filter((u: any) => u && u.name);
+
+    const resolvedWaiterUser =
+        waiterCandidates.find((u: any) => isWaiterRole(u)) ||
+        waiterCandidates.find((u: any) => !isCashierRole(u) && u.name?.toUpperCase() !== displayCashier) ||
+        waiterCandidates.find((u: any) => u.name?.toUpperCase() !== displayCashier) ||
+        null;
+
     const displayWaiter = isSelfService
         ? 'SELF-SERVICE'
-        : (tx.commissionUser?.name || tx.openedBy?.name || tx.createdBy?.name || 'SYSTEM').toUpperCase();
+        : (resolvedWaiterUser?.name || '').toUpperCase();
 
     // Billiard Session Times
     const startTime = tx.startTime || tx.table?.startTime || tx.createdAt;
