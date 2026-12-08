@@ -150,7 +150,11 @@ export class BilliardController {
     @Param('id', ParseIntPipe) id: number,
     @Request() req: any,
   ) {
-    const origin = req.headers.origin || req.headers.referer || `http://${req.headers.host}`;
+    const origin =
+      (req.query?.baseUrl as string) ||
+      req.headers.origin ||
+      req.headers.referer ||
+      `http://${req.headers.host}`;
     return this.billiardService.getTableQrCode(id, origin);
   }
 

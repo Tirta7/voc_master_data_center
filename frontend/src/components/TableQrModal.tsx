@@ -10,9 +10,23 @@ interface TableQrModalProps {
     tableName: string;
     isOpen: boolean;
     onClose: () => void;
+    stationType?: 'billiard' | 'cafe';
 }
 
-export default function TableQrModal({ tableId, tableName, isOpen, onClose }: TableQrModalProps) {
+export default function TableQrModal({
+    tableId,
+    tableName,
+    isOpen,
+    onClose,
+    stationType = 'billiard',
+}: TableQrModalProps) {
+    const isCafe = stationType === 'cafe';
+    const qrEndpoint = isCafe
+        ? `/cafe-table/self-service/table/${tableId}/qr`
+        : `/billiard/self-service/table/${tableId}/qr`;
+    const regenerateEndpoint = isCafe
+        ? `/cafe-table/${tableId}/regenerate-token`
+        : `/billiard/tables/${tableId}/regenerate-token`;
     const [mounted, setMounted] = useState(false);
     const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
     const [url, setUrl] = useState<string>('');
@@ -29,7 +43,8 @@ export default function TableQrModal({ tableId, tableName, isOpen, onClose }: Ta
         const fetchQr = async () => {
             try {
                 setLoading(true);
-                const res = await axios.get(`/billiard/self-service/table/${tableId}/qr`);
+                const originParam = encodeURIComponent(window.location.origin);
+                const res = await axios.get(`${qrEndpoint}?baseUrl=${originParam}`);
                 setQrDataUrl(res.data.qrCodeDataUrl);
                 setUrl(res.data.url);
             } catch (err) {
@@ -40,7 +55,7 @@ export default function TableQrModal({ tableId, tableName, isOpen, onClose }: Ta
         };
 
         fetchQr();
-    }, [isOpen, tableId]);
+    }, [isOpen, tableId, qrEndpoint]);
 
     if (!isOpen || !tableId || !mounted) return null;
 
@@ -55,8 +70,9 @@ export default function TableQrModal({ tableId, tableName, isOpen, onClose }: Ta
         if (!confirm(`Apakah Anda yakin ingin mengacak ulang QR ${tableName}?\n\nQR lama yang tertempel di meja akan mati seketika dan Anda harus mencetak stiker QR yang baru.`)) return;
         try {
             setLoading(true);
-            await axios.post(`/billiard/tables/${tableId}/regenerate-token`);
-            const res = await axios.get(`/billiard/self-service/table/${tableId}/qr`);
+            await axios.post(regenerateEndpoint);
+            const originParam = encodeURIComponent(window.location.origin);
+            const res = await axios.get(`${qrEndpoint}?baseUrl=${originParam}`);
             setQrDataUrl(res.data.qrCodeDataUrl);
             setUrl(res.data.url);
             alert(`QR Meja ${tableName} berhasil diacak ulang!`);
@@ -140,11 +156,11 @@ export default function TableQrModal({ tableId, tableName, isOpen, onClose }: Ta
             </head>
             <body>
                 <div class="sticker-card">
-                    <div class="brand">⚡ VOC BILLIARD</div>
+                    <div class="brand">${isCafe ? '☕ VOC BILLIARD CAFE' : '⚡ VOC BILLIARD'}</div>
                     <h1 class="table-name">${tableName}</h1>
                     <img src="${qrDataUrl}" class="qr-image" />
-                    <div class="instruction">SCAN UNTUK NYALAKAN MEJA</div>
-                    <div class="sub-instruction">Buka kamera HP / Scan QRIS untuk memilih paket & mulai bermain</div>
+                    <div class="instruction">${isCafe ? 'SCAN UNTUK PESAN MENU' : 'SCAN UNTUK NYALAKAN MEJA'}</div>
+                    <div class="sub-instruction">${isCafe ? 'Buka kamera HP untuk lihat menu, pesan F&B & bayar langsung via QRIS' : 'Buka kamera HP / Scan QRIS untuk memilih paket & mulai bermain'}</div>
                 </div>
                 <script>
                     window.onload = function() {
@@ -175,8 +191,12 @@ export default function TableQrModal({ tableId, tableName, isOpen, onClose }: Ta
                             <QrCode className="w-4 h-4" />
                         </div>
                         <div>
-                            <h3 className="text-sm font-black text-white uppercase tracking-tight">QR Meja: {tableName}</h3>
-                            <p className="text-[10px] text-slate-400">Scan untuk Self-Service Customer</p>
+                            <h3 className="text-sm font-black text-white uppercase tracking-tight">
+                                {isCafe ? `QR Meja Cafe: ${tableName}` : `QR Meja: ${tableName}`}
+                            </h3>
+                            <p className="text-[10px] text-slate-400">
+                                {isCafe ? 'Scan untuk Self-Order F&B Cafe' : 'Scan untuk Self-Service Customer'}
+                            </p>
                         </div>
                     </div>
                     <button
@@ -203,7 +223,7 @@ export default function TableQrModal({ tableId, tableName, isOpen, onClose }: Ta
                                     className="w-56 h-56 rounded-xl mx-auto"
                                 />
                                 <div className="text-[9px] font-black text-slate-900 uppercase tracking-widest mt-2">
-                                    {tableName} • VOC BILLIARD
+                                    {tableName} • {isCafe ? 'VOC CAFE' : 'VOC BILLIARD'}
                                 </div>
                             </div>
 

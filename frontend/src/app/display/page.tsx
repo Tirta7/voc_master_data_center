@@ -526,6 +526,9 @@ function SmartDisplayContent() {
  const showRatingPopupRef = useRef(showRatingPopup);
  const ratingMessageRef = useRef(ratingMessage);
  const txIdRef = useRef<number | null>(null);
+ const currentPaymentKeyRef = useRef<string | null>(null);
+ const ratedTxKeyRef = useRef<string | null>(null);
+ const ratingCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
  useEffect(() => {
  ratingSubmittedRef.current = ratingSubmitted;
@@ -543,7 +546,17 @@ function SmartDisplayContent() {
  const handleFocusChange = (data: { tableId: number, type: string } | null) => {
  setFocusedTableInfo(data);
  if (!data) {
+ if (ratingCloseTimerRef.current) {
+ clearTimeout(ratingCloseTimerRef.current);
+ ratingCloseTimerRef.current = null;
+ }
  setShowRating(false);
+ setShowRatingPopup(false);
+ showRatingPopupRef.current = false;
+ setRatingSubmitted(false);
+ ratingSubmittedRef.current = false;
+ currentPaymentKeyRef.current = null;
+ ratedTxKeyRef.current = null;
  setShowScratch(false);
  setMember(null);
  setPhoneNumber('');
@@ -556,15 +569,44 @@ function SmartDisplayContent() {
  console.log('[CFD] Received billing_payment_state:', data);
  setPaymentState(data);
  if (data) {
- // Only trigger popup if they haven't submitted yet and it's not currently showing
- if (!showRatingPopupRef.current && !ratingSubmittedRef.current) {
+ const incomingKey = data.transactionId
+ ? `tx_${data.transactionId}`
+ : `tbl_${data.tableId || ''}_${data.customerName || ''}`;
+ const isNewSession = incomingKey !== currentPaymentKeyRef.current;
+
+ if (isNewSession) {
+ // Transaksi / customer baru! Batalkan timer penutup dari customer sebelumnya & reset status rating
+ if (ratingCloseTimerRef.current) {
+ clearTimeout(ratingCloseTimerRef.current);
+ ratingCloseTimerRef.current = null;
+ }
+ currentPaymentKeyRef.current = incomingKey;
+ if (data.transactionId) {
+ txIdRef.current = data.transactionId;
+ }
+ setRatingSubmitted(false);
+ ratingSubmittedRef.current = false;
+
+ if (ratedTxKeyRef.current !== incomingKey) {
  setShowRatingPopup(true);
+ showRatingPopupRef.current = true;
+ setWaiterRating(0);
+ setKasirRating(0);
+ setRatingMessage('');
+ }
+ } else if (!showRatingPopupRef.current && !ratingSubmittedRef.current && ratedTxKeyRef.current !== incomingKey) {
+ setShowRatingPopup(true);
+ showRatingPopupRef.current = true;
  setRatingSubmitted(false);
  setWaiterRating(0);
  setKasirRating(0);
  setRatingMessage('');
  }
  } else {
+ if (ratingCloseTimerRef.current) {
+ clearTimeout(ratingCloseTimerRef.current);
+ ratingCloseTimerRef.current = null;
+ }
  if (showRatingPopupRef.current && !ratingSubmittedRef.current && txIdRef.current) {
  axios.post(`/public-transactions/${txIdRef.current}/rating`, {
  waiterRating: waiterRatingRef.current || 5,
@@ -572,8 +614,12 @@ function SmartDisplayContent() {
  ratingMessage: ratingMessageRef.current
  }).catch(console.error);
  }
+ currentPaymentKeyRef.current = null;
+ ratedTxKeyRef.current = null;
  setShowRatingPopup(false);
+ showRatingPopupRef.current = false;
  setRatingSubmitted(false); // Reset so it's fresh for the next transaction
+ ratingSubmittedRef.current = false;
  }
  };
 
@@ -3265,17 +3311,31 @@ function SmartDisplayContent() {
                                             const targetTxId = txIdRef.current || paymentState?.transactionId || tx?.id;
                                             if (!targetTxId) throw new Error("No transaction ID found");
                                             
+                                            const activeKey = currentPaymentKeyRef.current || `tx_${targetTxId}`;
+                                            ratedTxKeyRef.current = activeKey;
+
                                             await axios.post(`/public-transactions/${targetTxId}/rating`, {
                                                 waiterRating: waiterRating || 5, 
                                                 kasirRating: kasirRating || 5,
                                                 ratingMessage: '' // No text area in simple mode
                                             });
                                             setRatingSubmitted(true);
-                                            setTimeout(() => setShowRatingPopup(false), 2500);
+                                            ratingSubmittedRef.current = true;
+                                            if (ratingCloseTimerRef.current) {
+                                                clearTimeout(ratingCloseTimerRef.current);
+                                            }
+                                            ratingCloseTimerRef.current = setTimeout(() => {
+                                                if (currentPaymentKeyRef.current === activeKey) {
+                                                    setShowRatingPopup(false);
+                                                    showRatingPopupRef.current = false;
+                                                }
+                                                ratingCloseTimerRef.current = null;
+                                            }, 2500);
                                         } catch(e) {
                                             console.error("Error submitting rating:", e);
                                             // Fallback: forcefully close it if API fails so they aren't trapped
-                                            setShowRatingPopup(false); 
+                                            setShowRatingPopup(false);
+                                            showRatingPopupRef.current = false;
                                         }
                                     }}
                                     className={`w-full py-5 sm:py-6 rounded-2xl font-black text-base sm:text-lg md:text-xl uppercase tracking-wider transition-all duration-200 active:scale-95 shadow-xl ${

@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 import { useRouter } from 'next/navigation';
 import { useRealtimeData } from '@/context/RealtimeDataContext';
-import { Plus, Coffee, Utensils, CreditCard, ArrowRightLeft, Power, CheckCircle2, Timer, ChevronDown, ChevronUp, Clock, Loader2, Trash2, AlertCircle, AlertTriangle, Ban, ChevronRight, Bell, Receipt, Search } from 'lucide-react';
+import { Plus, Coffee, Utensils, CreditCard, ArrowRightLeft, Power, CheckCircle2, Timer, ChevronDown, ChevronUp, Clock, Loader2, Trash2, AlertCircle, AlertTriangle, Ban, ChevronRight, Bell, Receipt, Search, QrCode } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { useAlert } from '@/components/ui/AlertProvider';
 import NetworkMonitor from '@/components/NetworkMonitor';
@@ -16,6 +16,7 @@ import TrialExhaustedModal from '@/components/TrialExhaustedModal';
 import { socket } from '@/lib/socket';
 import TableOrderDetailsModal from '@/components/TableOrderDetailsModal';
 import TableInvoicePreviewModal from '@/components/TableInvoicePreviewModal';
+import TableQrModal from '@/components/TableQrModal';
 import WaitingListSidebar from '@/components/WaitingListSidebar';
 import { useLanguage } from '@/context/LanguageContext';
 import AIBattlePlanWidget from '@/components/AIBattlePlanWidget';
@@ -24,7 +25,7 @@ import { AIBroadcastOverlay } from '@/components/AIBroadcastOverlay';
 // import { API_URL } from '@/utils/urlUtils';
 
 // ─── Cafe Table Card ──────────────────────────────────────────────────────────
-function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onCancelItem, selectedItemIds = [], onToggleItem }: any) {
+function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onCancelItem, onShowQr, selectedItemIds = [], onToggleItem }: any) {
     const { hasPermission } = useAuth();
     const { t } = useLanguage();
     const [isDetailsOpen, setIsDetailsOpen] = useState(false);
@@ -80,8 +81,26 @@ function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onCanc
                         </div>
                     )}
                 </div>
-                <div className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest shrink-0 border ${isMember && isOccupied ? 'bg-white/10 text-white border-white/20' : isOccupied ? 'bg-indigo-50 text-indigo-600 border-indigo-100' : isBooked ? 'bg-amber-50 text-amber-600 border-amber-100' : 'bg-emerald-50 text-emerald-600 border-emerald-100'}`}>
-                    {isOccupied ? t('billiard.occupied', { defaultValue: 'TERISI' }) : isBooked ? 'Booked' : t('billiard.available', { defaultValue: 'TERSEDIA' })}
+                <div className="flex items-center gap-1.5 shrink-0">
+                    {isOccupied && onShowQr && (
+                        <button
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onShowQr(table.id, table.tableName);
+                            }}
+                            title="QR Self-Order Meja Cafe"
+                            className={`w-6 h-6 rounded-lg flex items-center justify-center border transition-all active:scale-95 ${
+                                isMember
+                                    ? 'bg-white/10 hover:bg-white/20 text-white border-white/20'
+                                    : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-600 border-emerald-200'
+                            }`}
+                        >
+                            <QrCode className="w-3.5 h-3.5" />
+                        </button>
+                    )}
+                    <div className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest shrink-0 border ${isMember && isOccupied ? 'bg-white/10 text-white border-white/20' : isOccupied ? 'bg-indigo-50 text-indigo-600 border-indigo-100' : isBooked ? 'bg-amber-50 text-amber-600 border-amber-100' : 'bg-emerald-50 text-emerald-600 border-emerald-100'}`}>
+                        {isOccupied ? t('billiard.occupied', { defaultValue: 'TERISI' }) : isBooked ? 'Booked' : t('billiard.available', { defaultValue: 'TERSEDIA' })}
+                    </div>
                 </div>
             </div>
 
@@ -195,15 +214,26 @@ function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onCanc
             {/* Actions */}
             <div className="p-2 pt-0 gap-1.5 mt-auto">
                 {!isOccupied ? (
-                    hasPermission('CAFE_START') && (
-                        <button
-                            onClick={() => onStart(table.id, isBooked ? table.bookedByName : '')}
-                            className={`w-full py-2.5 rounded-xl font-bold text-xs shadow-sm active:scale-[0.98] transition-all flex items-center justify-center gap-2 ${isBooked ? 'bg-amber-600 hover:bg-amber-700 text-white shadow-amber-100' : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-indigo-200'}`}
-                        >
-                            <Plus className="w-4 h-4 shrink-0" />
-                            <span className="truncate">{isBooked ? 'CHECK-IN' : t('cafe.newOrder').toUpperCase()}</span>
-                        </button>
-                    )
+                    <div className="flex items-center gap-1.5">
+                        {hasPermission('CAFE_START') && (
+                            <button
+                                onClick={() => onStart(table.id, isBooked ? table.bookedByName : '')}
+                                className={`flex-1 py-2.5 rounded-xl font-bold text-xs shadow-sm active:scale-[0.98] transition-all flex items-center justify-center gap-2 ${isBooked ? 'bg-amber-600 hover:bg-amber-700 text-white shadow-amber-100' : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-indigo-200'}`}
+                            >
+                                <Plus className="w-4 h-4 shrink-0" />
+                                <span className="truncate">{isBooked ? 'CHECK-IN' : t('cafe.newOrder').toUpperCase()}</span>
+                            </button>
+                        )}
+                        {onShowQr && (
+                            <button
+                                onClick={() => onShowQr(table.id, table.tableName)}
+                                title="QR Self-Order Meja Cafe"
+                                className="w-10 h-10 shrink-0 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-600 border border-emerald-200 flex items-center justify-center transition-all active:scale-95"
+                            >
+                                <QrCode className="w-4 h-4" />
+                            </button>
+                        )}
+                    </div>
                 ) : (
                     <div className="flex flex-col gap-1.5">
                         <div className="flex gap-1.5">
@@ -300,6 +330,7 @@ export default function CafeDashboardPage() {
     const [newestCustomerName, setNewestCustomerName] = useState<string | null>(null);
     const [lastSeenId, setLastSeenId] = useState<number>(0);
     const [searchQuery, setSearchQuery] = useState<string>('');
+    const [qrModalTable, setQrModalTable] = useState<{ id: number; name: string } | null>(null);
 
     useEffect(() => {
         const pendingUnhandled = entries.filter((e: any) =>
@@ -776,6 +807,7 @@ export default function CafeDashboardPage() {
                                     setIsOrderModalOpen(true);
                                 }}
                                 onTransfer={handleTransfer}
+                                onShowQr={(id: number, name: string) => setQrModalTable({ id, name })}
                                 selectedItemIds={selectedItemIds}
                                 onToggleItem={(itemId: number) => {
                                     setSelectedItemIds(prev =>
@@ -832,6 +864,14 @@ export default function CafeDashboardPage() {
                 onClose={() => setIsWaitingListOpen(false)}
                 tables={tables}
                 type="CAFE"
+            />
+
+            <TableQrModal
+                isOpen={!!qrModalTable}
+                onClose={() => setQrModalTable(null)}
+                tableId={qrModalTable?.id || null}
+                tableName={qrModalTable?.name || ''}
+                stationType="cafe"
             />
 
             {/* Popup Kuota Trial Habis (Pilihan Paket, QRIS & Form Klaim Voucher) */}

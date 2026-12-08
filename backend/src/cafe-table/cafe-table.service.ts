@@ -3,7 +3,13 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  Logger,
 } from '@nestjs/common';
+import * as crypto from 'crypto';
+import * as QRCode from 'qrcode';
+import { QrisUtil } from '../license/qris.util';
+import { SettingsService } from '../settings/settings.service';
+import { CafeService } from '../cafe/cafe.service';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In, Not, IsNull, DataSource } from 'typeorm';
 import { CafeTable, CafeTableStatus } from './entities/cafe-table.entity';
@@ -34,6 +40,8 @@ import { AIService } from '../ai/ai.service';
 
 @Injectable()
 export class CafeTableService {
+  private readonly logger = new Logger(CafeTableService.name);
+
   constructor(
     @InjectRepository(CafeTable)
     private cafeTableRepo: Repository<CafeTable>,
@@ -52,6 +60,10 @@ export class CafeTableService {
     @Inject(forwardRef(() => BilliardService))
     private billiardService: BilliardService,
 
+    @Inject(forwardRef(() => CafeService))
+    private cafeService: CafeService,
+
+    private readonly settingsService: SettingsService,
     private readonly dataSource: DataSource,
     private readonly aiService: AIService,
     private readonly eventEmitter: EventEmitter2,
@@ -561,5 +573,390 @@ export class CafeTableService {
     cafeTable.currentTransactionId = null;
     cafeTable.currentCustomer = null;
     await this.cafeTableRepo.save(cafeTable);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  CUSTOMER SELF-SERVICE: CAFE TABLE QR & F&B ORDERING VIA QRIS
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  private generatePublicToken(): string {
+    return 'cf_' + crypto.randomBytes(5).toString('hex');
+  }
+
+  async findCafeTableByIdOrToken(idOrToken: string | number): Promise<CafeTable> {
+    const raw = String(idOrToken ?? '').trim();
+    if (!raw) {
+      throw new NotFoundException('Meja Cafe tidak ditemukan.');
+    }
+
+    let table: CafeTable | null = null;
+    if (/^\d+$/.test(raw)) {
+      table = await this.cafeTableRepo.findOne({
+        where: { id: Number(raw), deletedAt: IsNull() },
+      });
+    } else {
+      table = await this.cafeTableRepo.findOne({
+        where: { publicToken: raw, deletedAt: IsNull() },
+      });
+    }
+
+    if (!table) {
+      throw new NotFoundException('Meja Cafe tidak ditemukan atau QR Code sudah tidak berlaku.');
+    }
+
+    if (!table.publicToken) {
+      table.publicToken = this.generatePublicToken();
+      await this.cafeTableRepo.save(table);
+    }
+
+    return table;
+  }
+
+  async regeneratePublicToken(id: number): Promise<CafeTable> {
+    const table = await this.cafeTableRepo.findOne({
+      where: { id, deletedAt: IsNull() },
+    });
+    if (!table) {
+      throw new NotFoundException(`Meja Cafe #${id} tidak ditemukan.`);
+    }
+
+    table.publicToken = this.generatePublicToken();
+    const saved = await this.cafeTableRepo.save(table);
+    this.billiardGateway.broadcastTableUpdate({ ...saved, type: 'cafe' });
+    return saved;
+  }
+
+  async getCafeTableQrCode(id: number, reqBaseUrl?: string) {
+    const table = await this.cafeTableRepo.findOne({
+      where: { id, deletedAt: IsNull() },
+    });
+    if (!table) {
+      throw new NotFoundException(`Meja Cafe #${id} tidak ditemukan.`);
+    }
+
+    if (!table.publicToken) {
+      table.publicToken = this.generatePublicToken();
+      await this.cafeTableRepo.save(table);
+    }
+
+    let baseUrl = 'http://localhost:3000';
+    if (reqBaseUrl) {
+      try {
+        baseUrl = new URL(reqBaseUrl).origin;
+      } catch {
+        baseUrl = reqBaseUrl.replace(/\/+$/, '');
+      }
+    }
+    const playUrl = `${baseUrl}/play/cafe/${table.publicToken}`;
+
+    const qrDataUrl = await QRCode.toDataURL(playUrl, {
+      margin: 1,
+      width: 400,
+      color: { dark: '#000000', light: '#ffffff' },
+    });
+
+    return {
+      tableId: table.id,
+      tableName: table.tableName,
+      publicToken: table.publicToken,
+      url: playUrl,
+      qrCodeDataUrl: qrDataUrl,
+    };
+  }
+
+  async getSelfServiceCafeTableInfo(idOrToken: string | number) {
+    const table = await this.findCafeTableByIdOrToken(idOrToken);
+    const settings = await this.settingsService.getSettings();
+
+    // Ambil pesanan aktif meja cafe jika sedang digunakan
+    let activeOrders: any[] = [];
+    if (table.currentTransactionId) {
+      const activeTx = await this.transactionRepo.findOne({
+        where: { id: table.currentTransactionId },
+        relations: ['orderItems', 'orderItems.menuItem'],
+      });
+      if (activeTx?.orderItems?.length) {
+        activeOrders = activeTx.orderItems
+          .filter((item) => item.status !== 'CANCELLED')
+          .map((item) => ({
+            id: item.id,
+            name: item.menuItem?.name || item.customName || 'Menu',
+            quantity: item.quantity,
+            price: Number(item.priceAtOrder || 0),
+            subtotal: Number(item.priceAtOrder || 0) * item.quantity,
+            status: item.status,
+            isPaid: item.isPaid,
+            note: item.note || null,
+            createdAt: item.createdAt,
+          }));
+      }
+    }
+
+    return {
+      table: {
+        id: table.id,
+        tableName: table.tableName,
+        capacity: table.capacity,
+        publicToken: table.publicToken,
+        status: table.status,
+        currentCustomer: table.currentCustomer || null,
+      },
+      activeOrders,
+      merchant: {
+        name: settings.businessName || 'VOC BILLIARD & CAFE',
+        address: settings.address || '',
+        hasQris: Boolean(settings.clientQrisString),
+        ppnPercentage: Number(settings.ppnPercentage || 0),
+        serviceChargePercentage: Number(settings.serviceChargePercentage || 0),
+        roundingKelipatan: Number(settings.roundingKelipatan || 0),
+      },
+    };
+  }
+
+  async createSelfServiceCafeOrder(
+    idOrToken: string | number,
+    dto: { customerName?: string; items: { id: number; quantity: number; note?: string }[] },
+  ) {
+    if (!dto.items || !Array.isArray(dto.items) || dto.items.length === 0) {
+      throw new BadRequestException('Pilih setidaknya 1 menu makanan atau minuman.');
+    }
+
+    const table = await this.findCafeTableByIdOrToken(idOrToken);
+
+    // Ambil detail menu aktif dari database
+    const rawItems = await this.cafeService.getAllMenuItems(false);
+    const itemMap = new Map(rawItems.map((i) => [i.id, i]));
+
+    let totalBase = 0;
+    const validatedItems: {
+      id: number;
+      name: string;
+      quantity: number;
+      price: number;
+      subtotal: number;
+      note?: string;
+    }[] = [];
+
+    for (const entry of dto.items) {
+      const qty = Math.max(1, Math.round(Number(entry.quantity) || 1));
+      const menuItem = itemMap.get(entry.id);
+      if (!menuItem) {
+        throw new BadRequestException(`Menu dengan ID #${entry.id} tidak ditemukan atau sedang tidak aktif.`);
+      }
+
+      if (
+        menuItem.category?.name?.toUpperCase() === 'STORE' &&
+        menuItem.stockQuantity !== null &&
+        menuItem.stockQuantity !== undefined
+      ) {
+        if (Number(menuItem.stockQuantity) < qty) {
+          throw new BadRequestException(
+            `Stok "${menuItem.name}" tidak mencukupi (sisa ${Number(menuItem.stockQuantity)} pcs).`,
+          );
+        }
+      }
+
+      const itemPrice = Number(
+        menuItem.isDiscountActive && menuItem.discountPrice ? menuItem.discountPrice : menuItem.price,
+      );
+      const subtotal = Math.round(itemPrice * qty);
+      totalBase += subtotal;
+
+      validatedItems.push({
+        id: menuItem.id,
+        name: menuItem.name,
+        quantity: qty,
+        price: itemPrice,
+        subtotal,
+        note: entry.note?.trim() || undefined,
+      });
+    }
+
+    if (totalBase <= 0) {
+      throw new BadRequestException('Total pesanan tidak valid.');
+    }
+
+    const settings = await this.settingsService.getSettings();
+    if (!settings.clientQrisString) {
+      throw new BadRequestException(
+        'QRIS Toko belum disetel oleh admin kasir. Silakan pesan langsung ke waiter/kasir.',
+      );
+    }
+
+    // Service Charge + PPN + pembulatan (rumus sama dengan kasir)
+    const charges = await this.transactionService.computeSelfServiceCharges(totalBase);
+
+    // Cari kode unik 1..499 agar nominal QRIS tidak bentrok
+    const existingUnpaid = await this.transactionRepo.find({
+      where: { status: In([TransactionStatus.UNPAID, TransactionStatus.PARTIAL]) },
+      select: ['grandTotal', 'billingDetails'],
+    });
+    const takenAmounts = new Set<number>();
+    for (const t of existingUnpaid) {
+      takenAmounts.add(Math.round(Number(t.grandTotal || 0)));
+      const bd: any = t.billingDetails;
+      if (bd?.pendingSelfServiceCafe?.amount) {
+        takenAmounts.add(Math.round(Number(bd.pendingSelfServiceCafe.amount)));
+      }
+    }
+
+    let uniqueCode = Math.floor(Math.random() * 300) + 1;
+    let finalAmount = charges.total + uniqueCode;
+    let tries = 0;
+    while (takenAmounts.has(finalAmount) && tries < 60) {
+      uniqueCode = Math.floor(Math.random() * 499) + 1;
+      finalAmount = charges.total + uniqueCode;
+      tries++;
+    }
+
+    const dynamicQris = QrisUtil.generateDynamicQris(settings.clientQrisString, finalAmount);
+    const qrCodeDataUrl = await QRCode.toDataURL(dynamicQris, {
+      margin: 1,
+      width: 360,
+      color: { dark: '#000000', light: '#ffffff' },
+    });
+
+    const customerName =
+      dto.customerName?.trim() || table.currentCustomer || `Tamu ${table.tableName}`;
+
+    // Cek apakah meja cafe sudah memiliki transaksi aktif (UNPAID / PARTIAL)
+    let targetTx: Transaction | null = null;
+    if (table.status === CafeTableStatus.OCCUPIED && table.currentTransactionId) {
+      targetTx = await this.transactionRepo.findOne({
+        where: {
+          id: table.currentTransactionId,
+          status: In([TransactionStatus.UNPAID, TransactionStatus.PARTIAL]),
+        },
+      });
+    }
+
+    const selfServiceCafeMeta = {
+      selfServiceCafe: true,
+      isCafeTable: true,
+      cafeTableId: table.id,
+      tableName: table.tableName,
+      publicToken: table.publicToken,
+      customerName,
+      items: validatedItems,
+      basePrice: totalBase,
+      charges,
+      uniqueCode,
+      amount: finalAmount,
+      dynamicQris,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (targetTx) {
+      // Unified Billing: tempelkan ke transaksi aktif Meja Cafe
+      targetTx.billingDetails = {
+        ...(targetTx.billingDetails || {}),
+        pendingSelfServiceCafe: selfServiceCafeMeta,
+      };
+      await this.transactionRepo.save(targetTx);
+
+      this.logger.log(
+        `[Self-Service Meja Cafe] Unified to active TX #${targetTx.invoiceNumber} | ${table.tableName} | Tamu: ${customerName} | Total: Rp ${finalAmount.toLocaleString('id-ID')} (Unik: +${uniqueCode})`,
+      );
+
+      return {
+        success: true,
+        transactionId: targetTx.id,
+        invoiceNumber: targetTx.invoiceNumber,
+        cafeTableId: table.id,
+        tableName: table.tableName,
+        customerName,
+        items: validatedItems,
+        itemCount: validatedItems.reduce((acc, i) => acc + i.quantity, 0),
+        basePrice: totalBase,
+        charges,
+        uniqueCode,
+        amount: finalAmount,
+        qrisString: dynamicQris,
+        qrCodeDataUrl,
+        isUnified: true,
+      };
+    }
+
+    // Standalone prepaid transaction untuk Meja Cafe yang masih AVAILABLE
+    const activeDay = await this.shiftService.getOrCreateActiveBusinessDay();
+    const assignedWaiterId = await this.shiftService.findAssignedWaiterForTable('CAFE', table.id);
+
+    const newTx = this.transactionRepo.create({
+      invoiceNumber: genInvoice(),
+      customerName,
+      cafeTableId: table.id,
+      status: TransactionStatus.UNPAID,
+      type: TransactionType.CAFE,
+      cafeTotal: totalBase,
+      billiardTotal: 0,
+      grandTotal: finalAmount,
+      serviceChargeAmount: charges.serviceCharge,
+      vatAmount: charges.vat,
+      roundingAmount: charges.rounding,
+      sessionType: 'cafe-self-service',
+      startTime: new Date(),
+      openedByUserId: 1,
+      createdByUserId: 1,
+      commissionUserId: assignedWaiterId ?? 1,
+      businessDayId: activeDay.id,
+      billingDetails: selfServiceCafeMeta,
+      paymentDetails: [selfServiceCafeMeta],
+      remarks: `[SELF-SERVICE CAFE] ${table.tableName} - ${customerName} (${validatedItems.length} menu)`,
+    });
+
+    const savedTx = await this.transactionRepo.save(newTx);
+
+    this.logger.log(
+      `[Self-Service Meja Cafe] Order created: TX #${savedTx.invoiceNumber} | ${table.tableName} | Tamu: ${customerName} | Total: Rp ${finalAmount.toLocaleString('id-ID')} (Unik: +${uniqueCode})`,
+    );
+
+    return {
+      success: true,
+      transactionId: savedTx.id,
+      invoiceNumber: savedTx.invoiceNumber,
+      cafeTableId: table.id,
+      tableName: table.tableName,
+      customerName,
+      items: validatedItems,
+      itemCount: validatedItems.reduce((acc, i) => acc + i.quantity, 0),
+      basePrice: totalBase,
+      charges,
+      uniqueCode,
+      amount: finalAmount,
+      qrisString: dynamicQris,
+      qrCodeDataUrl,
+      isUnified: false,
+    };
+  }
+
+  async getSelfServiceCafeOrderStatus(txId: number, expectedAmount?: number) {
+    const tx = await this.transactionRepo.findOne({
+      where: { id: txId },
+      relations: ['cafeTable'],
+    });
+    if (!tx) {
+      throw new NotFoundException('Transaksi tidak ditemukan.');
+    }
+
+    const bd: any = tx.billingDetails || {};
+    const pendingCafe = bd.pendingSelfServiceCafe;
+
+    // Standalone order: WAJIB cek tx.status === PAID (tidak boleh asumsi dari !pendingCafe)
+    // Unified order (meja cafe sedang OCCUPIED): cek apakah webhook sudah mencatat lastPaidSelfServiceCafe dengan nominal yang cocok
+    let isPaid = tx.status === TransactionStatus.PAID;
+    if (!isPaid && expectedAmount && bd.lastPaidSelfServiceCafe && !pendingCafe) {
+      const lastPaidAmt = Math.round(Number(bd.lastPaidSelfServiceCafe.amount || 0));
+      if (lastPaidAmt === Math.round(expectedAmount)) {
+        isPaid = true;
+      }
+    }
+
+    return {
+      transactionId: tx.id,
+      invoiceNumber: tx.invoiceNumber,
+      status: isPaid ? 'PAID' : tx.status,
+      isPaid,
+      tableName: tx.cafeTable?.tableName || null,
+    };
   }
 }

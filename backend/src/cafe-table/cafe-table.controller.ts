@@ -6,6 +6,8 @@ import {
   Delete,
   Body,
   Param,
+  Query,
+  Headers,
   ParseIntPipe,
   UseGuards,
   Request,
@@ -39,6 +41,49 @@ export class CafeTableController {
   @UseGuards(AuthGuard('jwt'))
   bulkGenerate(@Body() body: { count: number; prefix: string; startIndex: number; capacity?: number }) {
     return this.service.bulkGenerateTables(body);
+  }
+
+  // ── Customer Self-Service (Public & QR Management) ────────────────────────
+
+  @Get('self-service/table/:idOrToken')
+  getSelfServiceTableInfo(@Param('idOrToken') idOrToken: string) {
+    return this.service.getSelfServiceCafeTableInfo(idOrToken);
+  }
+
+  @Post('self-service/table/:idOrToken/order')
+  createSelfServiceOrder(
+    @Param('idOrToken') idOrToken: string,
+    @Body() body: { customerName?: string; items: { id: number; quantity: number; note?: string }[] },
+  ) {
+    return this.service.createSelfServiceCafeOrder(idOrToken, body);
+  }
+
+  @Get('self-service/order/:txId/status')
+  getSelfServiceOrderStatus(
+    @Param('txId', ParseIntPipe) txId: number,
+    @Query('amount') amount?: string,
+  ) {
+    return this.service.getSelfServiceCafeOrderStatus(
+      txId,
+      amount ? Number(amount) : undefined,
+    );
+  }
+
+  @Get('self-service/table/:id/qr')
+  @UseGuards(AuthGuard('jwt'))
+  getCafeTableQr(
+    @Param('id', ParseIntPipe) id: number,
+    @Query('baseUrl') baseUrl?: string,
+    @Request() req?: any,
+  ) {
+    const origin = baseUrl || req?.headers?.origin || req?.headers?.referer;
+    return this.service.getCafeTableQrCode(id, origin);
+  }
+
+  @Post(':id/regenerate-token')
+  @UseGuards(AuthGuard('jwt'))
+  regeneratePublicToken(@Param('id', ParseIntPipe) id: number) {
+    return this.service.regeneratePublicToken(id);
   }
 
   @Patch(':id')

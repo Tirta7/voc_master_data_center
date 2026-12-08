@@ -221,7 +221,7 @@ export class WebhookService {
       if (selfCafe && Math.round(Number(selfCafe.amount || 0)) === amount) {
         matchedTx = tx;
         this.logger.log(
-          `[Webhook Notification] 🎯 MATCH SELF-SERVICE F&B! Meja: ${tx.table?.tableName || tx.tableId} | TX #${tx.invoiceNumber} -> Rp ${amount}`,
+          `[Webhook Notification] 🎯 MATCH SELF-SERVICE F&B! Meja: ${tx.table?.tableName || tx.cafeTable?.tableName || tx.tableId || tx.cafeTableId} | TX #${tx.invoiceNumber} -> Rp ${amount}`,
         );
         break;
       }
@@ -240,11 +240,18 @@ export class WebhookService {
     if (!matchedTx) {
       try {
         const activeTableTxs = await this.transactionRepository.find({
-          where: {
-            table: {
-              status: Not(TableStatus.AVAILABLE),
+          where: [
+            {
+              table: {
+                status: Not(TableStatus.AVAILABLE),
+              },
             },
-          },
+            {
+              cafeTable: {
+                status: CafeTableStatus.OCCUPIED,
+              },
+            },
+          ],
           relations: [
             'table',
             'cafeTable',
@@ -359,15 +366,21 @@ export class WebhookService {
       let cafeOrderProcessed = false;
       let orderedItemIds: number[] = [];
 
-      if (selfCafeMeta && matchedTx.tableId) {
+      if (selfCafeMeta && (matchedTx.tableId || matchedTx.cafeTableId)) {
         try {
+          const targetLabel = matchedTx.table?.tableName
+            ? `Meja Billiard ${matchedTx.table.tableName}`
+            : matchedTx.cafeTable?.tableName
+            ? `Meja Cafe ${matchedTx.cafeTable.tableName}`
+            : `Meja #${matchedTx.tableId || matchedTx.cafeTableId}`;
+
           this.logger.log(
-            `[Self-Service F&B Auto-Dispatch] Dispatching F&B order for Meja #${matchedTx.tableId} (TRX #${matchedTx.id}) to Kitchen/Bar before payment finalization...`,
+            `[Self-Service F&B Auto-Dispatch] Dispatching F&B order for ${targetLabel} (TRX #${matchedTx.id}) to Kitchen/Bar before payment finalization...`,
           );
 
           orderedItemIds = await this.cafeService.processOrder(
             selfCafeMeta.items,
-            matchedTx.tableId,
+            matchedTx.tableId || undefined,
             matchedTx.id,
             matchedTx.createdByUserId || 1,
             'Self-Service QRIS',
@@ -638,8 +651,12 @@ export class WebhookService {
         this.eventsGateway.server.emit('payment_notification_success', socketPayload);
         this.eventsGateway.server.emit('self_service_order_paid', {
           ...socketPayload,
-          tableId: matchedTx.tableId,
-          publicToken: startedTable?.publicToken || matchedTx.table?.publicToken,
+          tableId: matchedTx.tableId || null,
+          cafeTableId: matchedTx.cafeTableId || null,
+          publicToken:
+            startedTable?.publicToken ||
+            matchedTx.table?.publicToken ||
+            matchedTx.cafeTable?.publicToken,
           sessionSecret: startedTable?.activeSessionSecret || selfMeta?.sessionSecret,
         });
 
@@ -668,6 +685,10 @@ export class WebhookService {
         if (freshTx?.billingDetails) {
           let detailsChanged = false;
           if (freshTx.billingDetails.pendingSelfServiceCafe) {
+            freshTx.billingDetails.lastPaidSelfServiceCafe = {
+              amount: freshTx.billingDetails.pendingSelfServiceCafe.amount,
+              paidAt: new Date().toISOString(),
+            };
             delete freshTx.billingDetails.pendingSelfServiceCafe;
             detailsChanged = true;
           }

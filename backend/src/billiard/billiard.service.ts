@@ -5353,7 +5353,14 @@ export class BilliardService implements OnModuleInit {
       await this.tableRepository.save(table);
     }
 
-    const baseUrl = reqBaseUrl ? reqBaseUrl.replace(/\/+$/, '') : 'http://localhost:3000';
+    let baseUrl = 'http://localhost:3000';
+    if (reqBaseUrl) {
+      try {
+        baseUrl = new URL(reqBaseUrl).origin;
+      } catch {
+        baseUrl = reqBaseUrl.replace(/\/+$/, '');
+      }
+    }
     const playUrl = `${baseUrl}/play/${table.publicToken}`;
 
     const qrDataUrl = await QRCode.toDataURL(playUrl, {
@@ -5432,8 +5439,15 @@ export class BilliardService implements OnModuleInit {
 
     const table = await this.findTableByIdOrToken(idOrToken);
 
-    // 🔒 Proteksi: Jika meja sedang dimainkan, hanya pemegang sesi sah yang dapat memesan F&B
-    if (table.status !== TableStatus.AVAILABLE && table.activeSessionSecret) {
+    // 🔒 Proteksi: Meja billiard harus sudah dinyalakan / aktif dimainkan sebelum memesan F&B
+    if (table.status === TableStatus.AVAILABLE) {
+      throw new BadRequestException(
+        `Meja ${table.tableName} belum dinyalakan. Silakan mulai sesi bermain terlebih dahulu sebelum memesan F&B.`,
+      );
+    }
+
+    // 🔒 Proteksi: Hanya pemegang sesi sah yang dapat memesan F&B
+    if (table.activeSessionSecret) {
       if (dto.sessionSecret !== table.activeSessionSecret) {
         throw new ForbiddenException('Akses ditolak. Hanya pemain yang memegang meja ini yang dapat memesan F&B.');
       }
@@ -5512,11 +5526,8 @@ export class BilliardService implements OnModuleInit {
 
     const customerName = dto.customerName?.trim() || table.bookedByName || 'Customer Meja ' + table.tableName;
 
-    // 🛡️ UNIFIED BILLING: Jika meja sedang aktif bermain, satukan pesanan F&B ke transaksi aktif meja!
-    let targetTx: Transaction | null = null;
-    if (table.status !== TableStatus.AVAILABLE) {
-      targetTx = await this.transactionService.getActiveTransactionByTable(table.id, true);
-    }
+    // 🛡️ UNIFIED BILLING: Satukan pesanan F&B ke transaksi aktif meja!
+    const targetTx: Transaction | null = await this.transactionService.getActiveTransactionByTable(table.id, true);
 
     const selfServiceCafeMeta = {
       selfServiceCafe: true,

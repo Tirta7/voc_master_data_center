@@ -20,25 +20,39 @@ const nextConfig = {
     // ─── Required for Docker deployment ───────────────────────
     output: 'standalone',
 
-    // ⚡ OPTIMASI HTTP HEADERS: Aggressive caching untuk assets statis
-    // Ini yang paling berdampak untuk mempercepat loading via Cloudflare Tunnel
+    // ⚡ OPTIMASI HTTP HEADERS: Aggressive caching untuk assets statis (HANYA di production;
+    // di dev mode chunk tidak di-hash sehingga immutable cache bikin browser stuck di kode lama)
     async headers() {
+        const isProd = process.env.NODE_ENV === 'production';
         return [
-            {
-                // ✅ JS, CSS, fonts yang di-hash Next.js → bisa di-cache permanen
-                // File ini selalu berganti nama jika konten berubah (content-addressed)
-                source: '/_next/static/:path*',
-                headers: [
-                    {
-                        key: 'Cache-Control',
-                        value: 'public, max-age=31536000, immutable', // 1 tahun
-                    },
-                    {
-                        key: 'Vary',
-                        value: 'Accept-Encoding',
-                    },
-                ],
-            },
+            ...(isProd
+                ? [
+                      {
+                          // ✅ JS, CSS, fonts yang di-hash Next.js → bisa di-cache permanen di production
+                          source: '/_next/static/:path*',
+                          headers: [
+                              {
+                                  key: 'Cache-Control',
+                                  value: 'public, max-age=31536000, immutable', // 1 tahun
+                              },
+                              {
+                                  key: 'Vary',
+                                  value: 'Accept-Encoding',
+                              },
+                          ],
+                      },
+                  ]
+                : [
+                      {
+                          source: '/_next/static/:path*',
+                          headers: [
+                              {
+                                  key: 'Cache-Control',
+                                  value: 'no-store, must-revalidate',
+                              },
+                          ],
+                      },
+                  ]),
             {
                 // ✅ Assets di folder /public (gambar, logo, ikon, dll)
                 source: '/uploads/:path*',

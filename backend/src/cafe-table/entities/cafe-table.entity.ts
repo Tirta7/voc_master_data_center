@@ -20,6 +20,9 @@ export class CafeTable {
   @Column({ unique: true })
   tableName: string;
 
+  @Column({ type: 'varchar', length: 64, unique: true, nullable: true })
+  publicToken: string | null;
+
   @Column({ type: 'int', default: 4 })
   capacity: number;
 

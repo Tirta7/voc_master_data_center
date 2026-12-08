@@ -12,6 +12,8 @@ import { TransactionModule } from '../transaction/transaction.module';
 import { BilliardModule } from '../billiard/billiard.module';
 import { AIModule } from '../ai/ai.module';
 import { LicenseModule } from '../license/license.module';
+import { SettingsModule } from '../settings/settings.module';
+import { CafeModule } from '../cafe/cafe.module';
 
 @Module({
   imports: [
@@ -20,7 +22,9 @@ import { LicenseModule } from '../license/license.module';
     forwardRef(() => SocketModule),
     forwardRef(() => TransactionModule),
     forwardRef(() => BilliardModule),
+    forwardRef(() => CafeModule),
     forwardRef(() => AIModule),
+    SettingsModule,
     LicenseModule,
   ],
   providers: [CafeTableService],
