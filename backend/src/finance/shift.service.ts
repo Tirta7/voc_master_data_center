@@ -1742,7 +1742,10 @@ export class ShiftService {
       }, {}),
     ).map(([name, stats]: [string, any]) => ({ name, ...stats }));
 
+    // 1. Calculate Revenue and aggregate global methods
     transactions.forEach((tx) => {
+      if (tx.status === TransactionStatus.CANCELLED) return;
+
       // Count transactions per creator (waiter)
       const creatorId = tx.createdByUserId;
       if (creatorId) {
@@ -1754,29 +1757,7 @@ export class ShiftService {
       const isTopUp = tx.type === 'TOPUP';
       const txGrandTotal = Number(tx.grandTotal || 0);
 
-      // 1. Calculate Revenue and aggregate global methods
-      const txPayments: { method: string; amount: number }[] = [];
-
-      if (tx.payments && tx.payments.length > 0) {
-        tx.payments.forEach((p) => {
-          txPayments.push({
-            method: p.paymentMethod,
-            amount: Number(p.totalPaid),
-          });
-        });
-      } else if (tx.paymentDetails && Array.isArray(tx.paymentDetails)) {
-        tx.paymentDetails.forEach((p: any) => {
-          txPayments.push({
-            method: p.method || 'UNKNOWN',
-            amount: Number(p.amount),
-          });
-        });
-      } else if (Number(tx.paidAmount) > 0) {
-        txPayments.push({
-          method: (tx as any).paymentMethod || 'CASH',
-          amount: Number(tx.paidAmount),
-        });
-      }
+      const txPayments = this.getNormalizedTxPayments(tx);
 
       txPayments.forEach((p) => {
         const m = p.method.toUpperCase();
@@ -1933,33 +1914,7 @@ export class ShiftService {
           }
         }
 
-        const txPayments: { method: string; amount: number; tenderedAmount?: number; changeAmount?: number; }[] = [];
-        if (tx.payments && tx.payments.length > 0) {
-          tx.payments.forEach((p) => {
-            txPayments.push({
-              method: p.paymentMethod,
-              amount: Number(p.totalPaid),
-              tenderedAmount: Number(p.tenderedAmount || p.totalPaid),
-              changeAmount: Number(p.changeAmount || 0)
-            });
-          });
-        } else if (tx.paymentDetails && Array.isArray(tx.paymentDetails)) {
-          tx.paymentDetails.forEach((p: any) => {
-            txPayments.push({
-              method: p.method || 'UNKNOWN',
-              amount: Number(p.amount),
-              tenderedAmount: Number(p.tenderedAmount || p.amount),
-              changeAmount: Number(p.changeAmount || 0)
-            });
-          });
-        } else if (Number(tx.paidAmount) > 0) {
-          txPayments.push({
-            method: (tx as any).paymentMethod || 'CASH',
-            amount: Number(tx.paidAmount),
-            tenderedAmount: Number(tx.paidAmount),
-            changeAmount: 0
-          });
-        }
+        const txPayments = this.getNormalizedTxPayments(tx);
 
         txPayments.forEach((p) => {
           const m = p.method.toUpperCase();
@@ -2382,23 +2337,92 @@ export class ShiftService {
   /**
    * Mendapatkan daftar semua Business Day
    */
+  /**
+   * Normalisasi daftar pembayaran per transaksi:
+   * - Abaikan transaksi CANCELLED.
+   * - Pastikan total nominal pembayaran yang diatribusikan tidak pernah melebihi tx.grandTotal
+   *   agar Total Revenue, Payment Method Distribution, Sidebar, dan Grand Total Print selalu 100% sinkron.
+   */
+  private getNormalizedTxPayments(
+    tx: Transaction,
+  ): { method: string; amount: number; tenderedAmount: number; changeAmount: number }[] {
+    if (tx.status === TransactionStatus.CANCELLED) return [];
+
+    const raw: { method: string; amount: number; tenderedAmount: number; changeAmount: number }[] = [];
+    if (tx.payments && tx.payments.length > 0) {
+      tx.payments.forEach((p) => {
+        raw.push({
+          method: (p.paymentMethod || 'CASH').toUpperCase(),
+          amount: Number(p.totalPaid || 0),
+          tenderedAmount: Number(p.tenderedAmount || p.totalPaid || 0),
+          changeAmount: Number(p.changeAmount || 0),
+        });
+      });
+    } else if (tx.paymentDetails && Array.isArray(tx.paymentDetails)) {
+      tx.paymentDetails.forEach((p: any) => {
+        if (Number(p.amount || 0) > 0) {
+          raw.push({
+            method: (p.method || 'UNKNOWN').toUpperCase(),
+            amount: Number(p.amount || 0),
+            tenderedAmount: Number(p.tenderedAmount || p.amount || 0),
+            changeAmount: Number(p.changeAmount || 0),
+          });
+        }
+      });
+    } else if (Number(tx.paidAmount || 0) > 0) {
+      raw.push({
+        method: ((tx as any).paymentMethod || 'CASH').toUpperCase(),
+        amount: Number(tx.paidAmount || 0),
+        tenderedAmount: Number(tx.paidAmount || 0),
+        changeAmount: 0,
+      });
+    }
+
+    const txGrandTotal = Number(tx.grandTotal || 0);
+    const totalRaw = raw.reduce((s, p) => s + p.amount, 0);
+
+    if (txGrandTotal > 0 && totalRaw > txGrandTotal) {
+      let remaining = txGrandTotal;
+      return raw.map((p, idx) => {
+        let capped: number;
+        if (idx === raw.length - 1) {
+          capped = Math.max(0, Math.round(remaining));
+        } else {
+          capped = Math.min(remaining, Math.round((p.amount / totalRaw) * txGrandTotal));
+          remaining -= capped;
+        }
+        return {
+          ...p,
+          amount: capped,
+        };
+      });
+    }
+
+    return raw;
+  }
+
   async getBusinessDays(): Promise<BusinessDay[]> {
     const days = await this.businessDayRepo.find({
       order: { date: 'DESC', id: 'DESC' },
     });
 
     for (const day of days) {
-      if (Number(day.totalRevenue) === 0) {
+      if (!day.isClosed || Number(day.totalRevenue) === 0) {
         const txs = await this.transactionRepo.find({
           where: { businessDayId: day.id },
-          select: ['status', 'grandTotal', 'type']
+          relations: ['payments'],
         });
-        const revenue = txs
-          .filter(t => t.status === TransactionStatus.PAID || t.status === TransactionStatus.DEBT || t.status === TransactionStatus.PARTIAL)
-          .reduce((sum, t) => sum + Number(t.grandTotal), 0);
-        
+        let revenue = 0;
+        for (const t of txs) {
+          const payments = this.getNormalizedTxPayments(t);
+          for (const p of payments) {
+            if (p.method !== 'MEMBER' && p.method !== 'MEMBERSHIP') {
+              revenue += p.amount;
+            }
+          }
+        }
         day.totalRevenue = revenue;
-        
+
         // Save to DB if it's closed to fix past data
         if (day.isClosed && revenue > 0) {
           await this.businessDayRepo.update(day.id, { totalRevenue: revenue });

@@ -140,8 +140,13 @@ export default function BusinessDayPrintPage() {
   const addr  = settings.invoiceAddress || settings.address || '';
   const printAt = new Date();
 
-  // ── Financial Aggregates ──
-  const nonTopUp = txs.filter(t => t.type !== 'TOPUP');
+  // ── Financial Aggregates (Hanya hitung transaksi PAID / terbayar, selaras dengan shift.service.ts) ──
+  const paidTxs = txs.filter(
+    (t) =>
+      t.status !== 'CANCELLED' &&
+      (t.status === 'PAID' || Number(t.paidAmount || 0) >= Number(t.grandTotal || 0)),
+  );
+  const nonTopUp = paidTxs.filter(t => t.type !== 'TOPUP');
   const grossBilliard  = nonTopUp.reduce((s,t) => s+Number(t.billiardTotal||0), 0);
   const grossCafe      = nonTopUp.reduce((s,t) => {
     let c = Number(t.cafeTotal||0);
@@ -157,8 +162,8 @@ export default function BusinessDayPrintPage() {
   const totalSC        = nonTopUp.reduce((s,t) => s+Number(t.serviceChargeAmount||0), 0);
   const totalVAT       = nonTopUp.reduce((s,t) => s+Number(t.vatAmount||0), 0);
   const totalRounding  = nonTopUp.reduce((s,t) => s+Number(t.roundingAmount||0), 0);
-  const totalTopUp     = txs.filter(t=>t.type==='TOPUP').reduce((s,t)=>s+Number(t.grandTotal||0),0);
-  const totalGrand     = txs.reduce((s,t)=>s+Number(t.grandTotal||0),0);
+  const totalTopUp     = paidTxs.filter(t=>t.type==='TOPUP').reduce((s,t)=>s+Number(t.grandTotal||0),0);
+  const totalGrand     = paidTxs.reduce((s,t)=>s+Number(t.grandTotal||0),0);
   const netOmzet       = Number(sum.totalRevenue||bd.totalRevenue||0)||totalGrand;
 
   const methods: Record<string,number> = sum.paymentMethods||{};

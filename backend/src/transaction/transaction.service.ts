@@ -1406,7 +1406,10 @@ export class TransactionService {
 
       if (discPct > 0) slotRate = slotRate * (1 - discPct / 100);
       else if (discNom > 0) slotRate = Math.max(0, slotRate - discNom);
-      const segmentKey = `${slotName}_${dateVal}`; // Group by slot AND date for clarity in multi-day sessions
+      const businessDateVal = shiftedCurrent.toLocaleDateString('en-GB');
+      // Group by slot + effective hourly rate + business day (using businessDayOffset)
+      // so sessions crossing 00:00 within the same tariff slot stay as 1 unified row (QTY 1).
+      const segmentKey = `${slotName}_${Math.round(slotRate)}_${businessDateVal}`;
 
       if (!currentSegment || lastSegmentKey !== segmentKey) {
         // Finalize previous segment
@@ -2859,15 +2862,16 @@ export class TransactionService {
         `[processPayment] updateTotals DONE for ID: ${transactionId}. PaidAmount: ${savedTx.paidAmount}, GrandTotal: ${savedTx.grandTotal}`,
       );
 
-      // --- CALCULATE ACTUAL REVENUE & CHANGE (Khusus pembayaran TUNAI / CASH) ---
+      // --- CALCULATE ACTUAL REVENUE & CHANGE (Cegah totalPaid melebihi grandTotal pada Cash maupun Non-Cash) ---
       let actualRevenue = amount;
       const overpayment = Number(savedTx.paidAmount) - Number(savedTx.grandTotal);
       const isCash = (paymentRecord.paymentMethod || '').toUpperCase() === 'CASH' || (paymentRecord.paymentMethod || '').toUpperCase() === 'TUNAI';
       
-      if (isCash && overpayment > 0 && amount > 0) {
-        // Cap the change to not exceed the current payment amount
-        const change = Math.min(amount, overpayment);
-        actualRevenue = amount - change;
+      if (overpayment > 0 && amount > 0) {
+        // Cap excess so recorded totalPaid never exceeds grandTotal (prevents report mismatch)
+        const excess = Math.min(amount, overpayment);
+        actualRevenue = amount - excess;
+        const change = isCash ? excess : 0;
         
         // 1. Fix the payment record
         savedPayment.totalPaid = actualRevenue;
@@ -2876,7 +2880,7 @@ export class TransactionService {
         await queryRunner.manager.save(TransactionPayment, savedPayment);
         
         // 2. Fix the transaction paidAmount
-        savedTx.paidAmount = Number(savedTx.paidAmount) - change;
+        savedTx.paidAmount = Number(savedTx.paidAmount) - excess;
         
         // 3. Fix the payment details array snapshot
         if (savedTx.paymentDetails && Array.isArray(savedTx.paymentDetails)) {
@@ -2893,7 +2897,7 @@ export class TransactionService {
           paymentDetails: savedTx.paymentDetails,
         });
         
-        this.logger.log(`[processPayment] Corrected overpayment/change. Change: ${change}, Actual Revenue: ${actualRevenue}`);
+        this.logger.log(`[processPayment] Corrected overpayment/change (${paymentRecord.paymentMethod}). Excess: ${excess}, Change: ${change}, Actual Revenue: ${actualRevenue}`);
       }
 
       // Populate financial breakdown on savedPayment for receipts & reports
