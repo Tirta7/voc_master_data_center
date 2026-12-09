@@ -3138,24 +3138,6 @@ function SmartDisplayContent() {
  style={{ width: '100%', height: '100%', objectFit: 'contain' }}
  />
  </div>
-
- <div style={{
- position: 'absolute',
- top: '29%', 
- left: '50%',
- transform: 'translate(-50%, -50%)',
- background: '#ef4444', 
- color: '#fff',
- padding: '4px 16px',
- borderRadius: '9999px',
- fontSize: '13px',
- fontWeight: '900',
- whiteSpace: 'nowrap',
- boxShadow: '0 4px 14px rgba(239,68,68,0.5)',
- border: '2px solid rgba(255,255,255,0.9)'
- }}>
- Rp {Number(paymentState.paymentAmount || paymentState.remaining || 0).toLocaleString('id-ID')}
- </div>
  </div>
 
  {/* Baris Panduan 3 Langkah & Logo Bank/E-Wallet */}
