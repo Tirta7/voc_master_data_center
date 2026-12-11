@@ -366,9 +366,16 @@ const StartSessionModal: React.FC<StartSessionModalProps> = ({ isOpen, onClose, 
         }
     };
 
+    const submittingRef = useRef(false);
+
     const handleConfirm = async () => {
-        if (isLoading) return;
-        await proceedSessionStart();
+        if (isLoading || submittingRef.current) return;
+        submittingRef.current = true;
+        try {
+            await proceedSessionStart();
+        } finally {
+            submittingRef.current = false;
+        }
     };
 
     const handleValidateVoucher = async () => {

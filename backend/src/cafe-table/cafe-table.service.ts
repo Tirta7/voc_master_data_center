@@ -99,7 +99,11 @@ export class CafeTableService {
       activeTransactions = await this.transactionRepo.find({
         where: {
           id: In(activeTxIds),
-          status: In([TransactionStatus.UNPAID, TransactionStatus.PARTIAL]),
+          status: In([
+            TransactionStatus.UNPAID,
+            TransactionStatus.PARTIAL,
+            TransactionStatus.PAID,
+          ]),
         },
         relations: [
           'orderItems',
@@ -564,15 +568,27 @@ export class CafeTableService {
     const cafeTable = await this.cafeTableRepo.findOneBy({ id: cafeTableId });
     if (!cafeTable) throw new NotFoundException('Meja tidak ditemukan');
     if (cafeTable.currentTransactionId) {
-      await this.transactionRepo.update(cafeTable.currentTransactionId, {
-        status: TransactionStatus.CANCELLED,
-        remarks: 'CANCEL ORDER',
+      const tx = await this.transactionRepo.findOneBy({
+        id: cafeTable.currentTransactionId,
       });
+      // Hanya batalkan transaksi jika benar-benar UNPAID & belum ada pembayaran.
+      // Jika sudah PAID (mis. Self-Order QR Mandiri), JANGAN batalkan transaksinya — cukup kosongkan meja!
+      if (
+        tx &&
+        tx.status === TransactionStatus.UNPAID &&
+        Number(tx.paidAmount || 0) === 0
+      ) {
+        await this.transactionRepo.update(cafeTable.currentTransactionId, {
+          status: TransactionStatus.CANCELLED,
+          remarks: 'CANCEL ORDER',
+        });
+      }
     }
     cafeTable.status = CafeTableStatus.AVAILABLE;
     cafeTable.currentTransactionId = null;
     cafeTable.currentCustomer = null;
     await this.cafeTableRepo.save(cafeTable);
+    this.billiardGateway.broadcastTableUpdate({ ...cafeTable, type: 'cafe' });
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -819,13 +835,17 @@ export class CafeTableService {
     const customerName =
       dto.customerName?.trim() || table.currentCustomer || `Tamu ${table.tableName}`;
 
-    // Cek apakah meja cafe sudah memiliki transaksi aktif (UNPAID / PARTIAL)
+    // Cek apakah meja cafe sudah memiliki transaksi aktif (termasuk sesi QR Mandiri yang sudah PAID)
     let targetTx: Transaction | null = null;
     if (table.status === CafeTableStatus.OCCUPIED && table.currentTransactionId) {
       targetTx = await this.transactionRepo.findOne({
         where: {
           id: table.currentTransactionId,
-          status: In([TransactionStatus.UNPAID, TransactionStatus.PARTIAL]),
+          status: In([
+            TransactionStatus.UNPAID,
+            TransactionStatus.PARTIAL,
+            TransactionStatus.PAID,
+          ]),
         },
       });
     }

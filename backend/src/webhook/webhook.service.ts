@@ -643,6 +643,37 @@ export class WebhookService {
         }
       }
 
+      // ── AUTO-OCCUPY MEJA CAFE UNTUK SELF-ORDER QR MANDIRI ─────────────
+      // Agar kasir & waiter di halaman /cafe langsung melihat daftar pesanan & progres KDS/BDS
+      // dan HP pelanggan dapat memantau status pesanan aktifnya secara real-time.
+      if (selfCafeMeta && matchedTx.cafeTableId) {
+        try {
+          const cafeTableRepo = this.transactionRepository.manager.getRepository(CafeTable);
+          const cafeTbl = await cafeTableRepo.findOne({
+            where: { id: matchedTx.cafeTableId },
+          });
+          if (cafeTbl) {
+            if (cafeTbl.status === CafeTableStatus.AVAILABLE) {
+              cafeTbl.status = CafeTableStatus.OCCUPIED;
+              cafeTbl.currentTransactionId = matchedTx.id;
+              cafeTbl.currentCustomer = customerName;
+              await cafeTableRepo.save(cafeTbl);
+              this.logger.log(
+                `[Self-Service Meja Cafe] ✅ ${cafeTbl.tableName} ditandai TERISI (QR Mandiri • Lunas) untuk ${customerName}`,
+              );
+            }
+            try {
+              this.eventsGateway.server.emit('tableUpdate', { ...cafeTbl, type: 'cafe' });
+              this.eventsGateway.server.emit('table_update', { ...cafeTbl, type: 'cafe' });
+            } catch {}
+          }
+        } catch (cafeTblErr: any) {
+          this.logger.error(
+            `[Self-Service Meja Cafe] Gagal memperbarui status Meja Cafe #${matchedTx.cafeTableId}: ${cafeTblErr?.message || cafeTblErr}`,
+          );
+        }
+      }
+
       // ── TRIGGER REAL-TIME KE LAYAR KASIR, CFD & CUSTOMER ─────────────
       // Dipancarkan SETELAH startSession tuntas agar saat browser kasir me-refetch data meja,
       // meja sudah 100% berstatus IN_USE (tidak ada jeda/delay lagi)

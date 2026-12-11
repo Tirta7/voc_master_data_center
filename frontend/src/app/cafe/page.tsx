@@ -25,7 +25,7 @@ import { AIBroadcastOverlay } from '@/components/AIBroadcastOverlay';
 // import { API_URL } from '@/utils/urlUtils';
 
 // ─── Cafe Table Card ──────────────────────────────────────────────────────────
-function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onCancelItem, onShowQr, selectedItemIds = [], onToggleItem }: any) {
+function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onClearPaidTable, onCancelItem, onShowQr, selectedItemIds = [], onToggleItem }: any) {
     const { hasPermission } = useAuth();
     const { t } = useLanguage();
     const [isDetailsOpen, setIsDetailsOpen] = useState(false);
@@ -59,6 +59,16 @@ function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onCanc
     const bdsDone = bdsItems.length > 0 && bdsItems.every((i: any) => ['DONE', 'SERVED', 'COMPLETED'].includes(i.status?.toUpperCase()));
     const allDone = hasOrders && items.every((i: any) => ['DONE', 'SERVED', 'COMPLETED'].includes(i.status?.toUpperCase()));
     const mySelectedItems = selectedItemIds.filter((id: number) => items.some((i: any) => i.id === id));
+    const paidAmt = Number(activeTransaction?.paidAmount || 0);
+    const remainingBill = Math.max(0, Number(grandTotal || 0) - paidAmt);
+    const isQrSelfService = Boolean(
+        activeTransaction?.sessionType === 'cafe-self-service' ||
+        activeTransaction?.remarks?.includes('[SELF-SERVICE CAFE]') ||
+        activeTransaction?.billingDetails?.selfServiceCafe
+    );
+    const isFullyPaid = isOccupied && Boolean(
+        activeTransaction && (activeTransaction.status === 'PAID' || (remainingBill === 0 && paidAmt > 0))
+    );
 
     return (
         <div className={`relative group rounded-2xl transition-all duration-500 overflow-hidden border ${isMember && isOccupied
@@ -132,7 +142,14 @@ function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onCanc
                                 {(currentCustomer || 'G').charAt(0)}
                             </div>
                             <div className="min-w-0 flex-1">
-                                <p className={`text-[8px] md:text-[10px] font-black uppercase tracking-widest mb-0.5 leading-none ${isMember ? 'text-indigo-100' : 'text-indigo-400'}`}>Customer</p>
+                                <div className="flex items-center gap-1.5 mb-0.5">
+                                    <p className={`text-[8px] md:text-[10px] font-black uppercase tracking-widest leading-none ${isMember ? 'text-indigo-100' : 'text-indigo-400'}`}>Customer</p>
+                                    {isQrSelfService && (
+                                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-600 text-[7px] font-black uppercase tracking-wider leading-none">
+                                            QR Mandiri
+                                        </span>
+                                    )}
+                                </div>
                                 <p className={`text-xs md:text-sm font-black truncate leading-none uppercase ${isMember ? 'text-white' : 'text-slate-800'}`}>{currentCustomer || 'UMUM'}</p>
                                 {isMember && <p className="text-[7px] md:text-[8px] font-black text-indigo-200 uppercase tracking-[0.2em] leading-none mt-1">PREMIUM {tierName}</p>}
                             </div>
@@ -144,13 +161,15 @@ function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onCanc
                                     <p className="text-[8px] md:text-[9px] font-bold text-slate-400 uppercase flex items-center gap-1 mb-1">
                                         <CreditCard className="w-3 h-3" /> Tagihan
                                     </p>
-                                    <p className="text-sm md:text-lg font-black text-indigo-900 tabular-nums tracking-tight leading-none">
-                                        Rp {(() => {
-                                            const paid = Number(activeTransaction?.paidAmount || 0);
-                                            const remaining = Math.max(0, Number(grandTotal || 0) - paid);
-                                            return remaining.toLocaleString();
-                                        })()}
-                                    </p>
+                                    {isFullyPaid ? (
+                                        <p className="text-sm md:text-base font-black text-emerald-600 tracking-tight leading-none flex items-center gap-1">
+                                            <CheckCircle2 className="w-4 h-4 shrink-0" /> LUNAS
+                                        </p>
+                                    ) : (
+                                        <p className="text-sm md:text-lg font-black text-indigo-900 tabular-nums tracking-tight leading-none">
+                                            Rp {remainingBill.toLocaleString()}
+                                        </p>
+                                    )}
                                 </div>
                                 {hasOrders && (
                                     <div className="text-right flex flex-col items-end">
@@ -237,7 +256,15 @@ function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onCanc
                 ) : (
                     <div className="flex flex-col gap-1.5">
                         <div className="flex gap-1.5">
-                            {hasPermission('CAFE_PAY') && (
+                            {isFullyPaid && onClearPaidTable ? (
+                                <button
+                                    onClick={() => onClearPaidTable(table.id, table.tableName)}
+                                    className="flex-1 py-2.5 rounded-xl font-bold text-[10px] md:text-xs shadow-md active:scale-[0.98] transition-all flex items-center justify-center gap-1.5 md:gap-2 bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-100"
+                                >
+                                    <CheckCircle2 className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
+                                    <span className="truncate">KOSONGKAN MEJA</span>
+                                </button>
+                            ) : hasPermission('CAFE_PAY') && (
                                 <button
                                     onClick={() => onCheckout(table.id, mySelectedItems)}
                                     className={`flex-1 py-2.5 rounded-xl font-bold text-[10px] md:text-xs shadow-md active:scale-[0.98] transition-all flex items-center justify-center gap-1.5 md:gap-2 ${mySelectedItems.length > 0
@@ -801,6 +828,19 @@ export default function CafeDashboardPage() {
                                 table={t}
                                 onStart={handleStart}
                                 onCheckout={handleCheckout}
+                                onClearPaidTable={async (id: number, name: string) => {
+                                    const ok = await showConfirm(
+                                        'Kosongkan Meja',
+                                        `Tamu di ${name} sudah selesai dan semua pesanan telah LUNAS? Meja akan kembali ke status TERSEDIA.`,
+                                    );
+                                    if (!ok) return;
+                                    try {
+                                        await axios.post(`/cafe-table/${id}/close`);
+                                        refetchCafe();
+                                    } catch (err: any) {
+                                        showAlert('Gagal', err?.response?.data?.message || 'Gagal mengosongkan meja.', { variant: 'error' });
+                                    }
+                                }}
                                 onCancelItem={handleCancelItem}
                                 onOrder={(id: number) => {
                                     setOrderTableId(id);

@@ -469,14 +469,6 @@ function BillingContent() {
                     customerName: transaction?.customerName || transaction?.member?.name || 'Walk-in Guest',
                     transactionId: transaction.id,
                 });
-                // Trigger animasi & audio sukses ke layar CFD (Customer Facing Display)
-                socket.emit('cfd_payment_success', {
-                    amount: Number(paymentAmount || transaction.grandTotal || 0),
-                    source_name: paymentMethod || 'CASH',
-                    tableName: transaction?.table?.tableName || transaction?.cafeTable?.tableName || `Meja ${tableId}`,
-                    customerName: transaction?.customerName || transaction?.member?.name || 'Walk-in Guest',
-                    transactionId: transaction.id,
-                });
                 setIsPaymentSuccess(true);
             }
         } catch (error) {

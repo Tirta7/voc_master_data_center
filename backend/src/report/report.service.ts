@@ -3035,4 +3035,46 @@ export class ReportService {
       topWaiters,
     };
   }
+
+  /**
+   * Auto-Cleanup Retensi Log Lama (berjalan setiap hari pukul 04:00 pagi)
+   * Menghapus baris audit_logs dan user_status_logs yang lebih tua dari maintenanceAuditLogDays
+   * agar ukuran database PostgreSQL tetap ramping untuk operasional 1 tahun+.
+   */
+  @Cron('0 4 * * *')
+  async pruneOldOperationalLogs() {
+    try {
+      const settings = await this.settingsService.getSettings();
+      const configuredDays = Number(settings?.maintenanceAuditLogDays || 90);
+      const retentionDays = Math.max(30, configuredDays); // Minimal simpan 30 hari terakhir
+
+      const cutoff = new Date();
+      cutoff.setDate(cutoff.getDate() - retentionDays);
+
+      // 1. Bersihkan audit_logs lama
+      const auditRes = await this.auditRepository
+        .createQueryBuilder()
+        .delete()
+        .where('"createdAt" < :cutoff', { cutoff })
+        .execute();
+
+      // 2. Bersihkan user_status_logs lama (riwayat online/idle karyawan)
+      let statusDeleted = 0;
+      try {
+        const res: any = await this.auditRepository.manager.query(
+          `DELETE FROM user_status_logs WHERE "startedAt" < $1`,
+          [cutoff],
+        );
+        statusDeleted = Array.isArray(res) && typeof res[1] === 'number' ? res[1] : 0;
+      } catch (e: any) {
+        this.logger.warn(`[Log Maintenance] Skip user_status_logs cleanup: ${e?.message}`);
+      }
+
+      this.logger.log(
+        `[Log Maintenance] ✅ Auto-cleanup selesai (retensi ${retentionDays} hari): ${auditRes.affected || 0} audit_logs & ${statusDeleted} user_status_logs dihapus.`,
+      );
+    } catch (err: any) {
+      this.logger.error(`[Log Maintenance] Gagal auto-cleanup log: ${err?.message || err}`);
+    }
+  }
 }

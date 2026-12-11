@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X, Clock, PlusCircle, Check, Info, AlertCircle, Timer } from 'lucide-react';
 import axios from 'axios';
 import InputField from '@/components/ui/InputField';
@@ -236,8 +236,11 @@ const ExtendSessionModal: React.FC<ExtendSessionModalProps> = ({ isOpen, onClose
         return usableBalance >= extensionCost;
     })();
 
+    const submittingRef = useRef(false);
+
     const handleExtend = async (ignore: boolean) => {
-        if (!tableId || loading) return;
+        if (!tableId || loading || submittingRef.current) return;
+        submittingRef.current = true;
         setLoading(true);
         try {
             const res = await axios.post(`/billiard/tables/${tableId}/extend`, {
@@ -250,6 +253,7 @@ const ExtendSessionModal: React.FC<ExtendSessionModalProps> = ({ isOpen, onClose
             if (res.data?.conflict && !ignore) {
                 setConflictState(res.data);
                 setLoading(false);
+                submittingRef.current = false;
                 return;
             }
 
@@ -261,6 +265,7 @@ const ExtendSessionModal: React.FC<ExtendSessionModalProps> = ({ isOpen, onClose
             alert(error.response?.data?.message || 'Gagal menambah waktu bermain.');
         } finally {
             setLoading(false);
+            submittingRef.current = false;
         }
     };
 
