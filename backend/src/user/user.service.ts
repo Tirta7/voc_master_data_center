@@ -33,6 +33,7 @@ import { DataSource } from 'typeorm';
 @Injectable()
 export class UserService implements OnModuleInit {
   private readonly logger = new Logger(UserService.name);
+  private bulkPayrollCache = new Map<string, { data: Record<number, any>; expiresAt: number }>();
 
   constructor(
     @InjectRepository(PayrollConfig)
@@ -1202,13 +1203,15 @@ export class UserService implements OnModuleInit {
     );
 
     // basicSalary is already defined and calculated above
-    const total =
+    // Batasi total gaji bersih minimal Rp 0 (denda tidak boleh membuat gaji negatif dan menggelembungkan laba)
+    const rawTotal =
       basicSalary +
       totalServiceCommission +
       totalSalesCommission +
       totalProductionCommission +
       totalOvertimePay -
       totalPenalties;
+    const total = Math.max(0, rawTotal);
 
     return {
       basicSalary,
@@ -1407,23 +1410,43 @@ export class UserService implements OnModuleInit {
     end?: string,
     includeReleased: boolean = false,
   ) {
+    const cacheKey = `${month}_${year}_${start || ''}_${end || ''}_${includeReleased}`;
+    const now = Date.now();
+    for (const [k, v] of this.bulkPayrollCache.entries()) {
+      if (v.expiresAt <= now) this.bulkPayrollCache.delete(k);
+    }
+    const cached = this.bulkPayrollCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.data;
+    }
+
     const users = await this.userRepository.find();
     const results: Record<number, any> = {};
     const startDate = start ? new Date(start) : undefined;
     const endDate = end ? new Date(end) : undefined;
 
-    await Promise.all(
-      users.map(async (u) => {
-        results[u.id] = await this.calculateMonthlyPayroll(
-          u.id,
-          month,
-          year,
-          startDate,
-          endDate,
-          includeReleased,
-        );
-      }),
-    );
+    // Jalankan per batch 3 karyawan agar tidak membanjiri connection pool PostgreSQL saat kasir aktif
+    const BATCH_SIZE = 3;
+    for (let i = 0; i < users.length; i += BATCH_SIZE) {
+      const batch = users.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (u) => {
+          results[u.id] = await this.calculateMonthlyPayroll(
+            u.id,
+            month,
+            year,
+            startDate,
+            endDate,
+            includeReleased,
+          );
+        }),
+      );
+    }
+
+    this.bulkPayrollCache.set(cacheKey, {
+      data: results,
+      expiresAt: Date.now() + 30_000,
+    });
     return results;
   }
 

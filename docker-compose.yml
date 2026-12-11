@@ -92,6 +92,8 @@ services:
       mosquitto:
         condition: service_started
     environment:
+      # Node.js heap safeguard for long-range reports (1 year+)
+      NODE_OPTIONS: "--max-old-space-size=1536"
       # Database (PostgreSQL)
       DB_HOST: postgres
       DB_PORT: 5432

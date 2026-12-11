@@ -13,6 +13,8 @@ import { BusinessDay } from '../../finance/entities/business-day.entity';
 
 @Entity('transaction_payments')
 @Index('idx_transaction_payments_transaction', ['transactionId'])
+@Index('idx_transaction_payments_created', ['createdAt'])
+@Index('idx_transaction_payments_business_day', ['businessDayId'])
 export class TransactionPayment {
   @PrimaryGeneratedColumn()
   id: number;

@@ -1645,10 +1645,14 @@ export class ShiftService {
    * Mendapatkan rekapitulasi untuk Business Day tertentu
    */
   async getBusinessDayReport(businessDayId: number): Promise<any> {
-    // ── CACHE: Business Day Report (TTL 30s) ───────────────────────
+    // ── CACHE: Business Day Report (10s untuk hari aktif, 300s untuk hari closed) ──
     const cacheKey = `report_business_day_${businessDayId}`;
-    // const cached = await this.redisService.get(cacheKey);
-    // if (cached) return cached;
+    try {
+      const cachedRaw = await this.redisService.get(cacheKey);
+      if (cachedRaw) {
+        return typeof cachedRaw === 'string' ? JSON.parse(cachedRaw) : cachedRaw;
+      }
+    } catch {}
 
     const businessDay = await this.businessDayRepo.findOne({
       where: { id: businessDayId },
@@ -1663,20 +1667,51 @@ export class ShiftService {
     if (!businessDay)
       throw new NotFoundException('Business Day tidak ditemukan.');
 
+    // Fetch transaksi dengan 1:1 ManyToOne relations saja (hindari Cartesian JOIN orderItems x payments)
     const transactions = await this.transactionRepo.find({
       where: { businessDayId },
       relations: [
-        'orderItems',
-        'orderItems.menuItem',
-        'orderItems.menuItem.category',
         'table',
         'cafeTable',
         'createdBy',
         'createdBy.role',
-        'payments',
       ],
       order: { createdAt: 'DESC' },
     });
+
+    // Fetch payments & orderItems secara terpisah lalu pasangkan O(N) via Map
+    if (transactions.length > 0) {
+      const txIds = transactions.map((t) => t.id);
+      const [allPayments, allOrderItems] = await Promise.all([
+        this.shiftRepo.manager.find(TransactionPayment, {
+          where: { transactionId: In(txIds) },
+        }),
+        this.orderItemRepo.find({
+          where: { transactionId: In(txIds) },
+          relations: ['menuItem', 'menuItem.category'],
+        }),
+      ]);
+
+      const paymentsMap = new Map<number, TransactionPayment[]>();
+      for (const p of allPayments) {
+        const list = paymentsMap.get(p.transactionId);
+        if (list) list.push(p);
+        else paymentsMap.set(p.transactionId, [p]);
+      }
+
+      const itemsMap = new Map<number, OrderItem[]>();
+      for (const oi of allOrderItems) {
+        if (!oi.transactionId) continue;
+        const list = itemsMap.get(oi.transactionId);
+        if (list) list.push(oi);
+        else itemsMap.set(oi.transactionId, [oi]);
+      }
+
+      for (const tx of transactions) {
+        tx.payments = paymentsMap.get(tx.id) || [];
+        tx.orderItems = itemsMap.get(tx.id) || [];
+      }
+    }
 
     // Ensure shifts are sorted newest first
     businessDay.shifts.sort(
@@ -2213,12 +2248,11 @@ export class ShiftService {
       transactions: enrichedTransactions,
     };
 
-    // Cache the finalized report
-    await this.redisService.set(
-      cacheKey,
-      JSON.stringify(finalReport),
-      30, // 30s TTL
-    );
+    // Cache the finalized report (10s untuk hari aktif agar tetap responsif, 300s untuk hari sudah closed)
+    const ttlSeconds = businessDay.isClosed ? 300 : 10;
+    await this.redisService
+      .set(cacheKey, JSON.stringify(finalReport), ttlSeconds)
+      .catch(() => {});
 
     return finalReport;
   }
@@ -2404,10 +2438,12 @@ export class ShiftService {
   async getBusinessDays(): Promise<BusinessDay[]> {
     const days = await this.businessDayRepo.find({
       order: { date: 'DESC', id: 'DESC' },
+      take: 120, // Maks 4 bulan terbaru di sidebar agar tetap ringan
     });
 
+    // Hanya hitung live revenue untuk hari yang masih aktif (open) agar tidak terjadi N+1 query puluhan hari lama
     for (const day of days) {
-      if (!day.isClosed || Number(day.totalRevenue) === 0) {
+      if (!day.isClosed) {
         const txs = await this.transactionRepo.find({
           where: { businessDayId: day.id },
           relations: ['payments'],
@@ -2422,11 +2458,6 @@ export class ShiftService {
           }
         }
         day.totalRevenue = revenue;
-
-        // Save to DB if it's closed to fix past data
-        if (day.isClosed && revenue > 0) {
-          await this.businessDayRepo.update(day.id, { totalRevenue: revenue });
-        }
       }
     }
 

@@ -64,10 +64,11 @@ import { WebhookModule } from './webhook/webhook.module';
             ssl: { rejectUnauthorized: false },
             // DB Connection Pool for 100+ concurrent tables
             extra: {
-              max: 80,                     // Increased from 20 for 100+ tables
-              min: 10,                     // Keep minimum 10 warm connections
-              idleTimeoutMillis: 60000,   // Release idle connections after 60s
-              connectionTimeoutMillis: 10000, // Increased timeout for peak load
+              max: 40,                        // Balanced pool size (avoids overwhelming low-CPU Docker hosts)
+              min: 5,                         // Keep minimum 5 warm connections
+              idleTimeoutMillis: 60000,       // Release idle connections after 60s
+              connectionTimeoutMillis: 10000, // Timeout waiting for pool slot
+              statement_timeout: 25000,       // Safeguard: abort any single runaway query after 25s
             },
           };
         }
@@ -82,10 +83,11 @@ import { WebhookModule } from './webhook/webhook.module';
           synchronize: true,
           // DB Connection Pool for 100+ concurrent tables
           extra: {
-            max: 80,
-            min: 10,
+            max: 40,
+            min: 5,
             idleTimeoutMillis: 60000,
             connectionTimeoutMillis: 10000,
+            statement_timeout: 25000,
           },
         };
       },

@@ -16,6 +16,7 @@ import {
   Transaction,
   TransactionStatus,
 } from '../transaction/entities/transaction.entity';
+import { TransactionPayment } from '../transaction/entities/transaction-payment.entity';
 import { Ingredient } from '../inventory/entities/ingredient.entity';
 import { MenuItem } from '../cafe/entities/menu-item.entity';
 import { OrderItem, OrderItemStatus } from '../cafe/entities/order-item.entity';
@@ -76,6 +77,8 @@ export class ReportService {
   ) {}
 
   private readonly logger = new Logger(ReportService.name);
+  // Short-lived cache (30s) for heavy date-range reports to prevent repeated DB spikes
+  private detailedReportCache = new Map<string, { data: any; expiresAt: number }>();
 
   private parseDate(
     dateStr: string | undefined,
@@ -331,15 +334,41 @@ export class ReportService {
       return { ...it, engineeringCategory: cat, aiAdvice: advice };
     }).sort((a, b) => b.totalQty - a.totalQty);
 
-    // 4. Table Profitability Analysis
+    // 4. Table Profitability Analysis (split queries to avoid Cartesian JOIN explosion on 4-month ranges)
     const transactions = await this.transactionRepository.find({
       where: {
         createdAt: Between(startD, endD),
         status: TransactionStatus.PAID,
       },
-      relations: ['table', 'cafeTable', 'orderItems', 'orderItems.menuItem', 'orderItems.menuItem.category'],
+      relations: ['table', 'cafeTable'],
     });
 
+    const menuInfoMap = new Map<number, { name: string; categoryName: string }>();
+    for (const mi of allItems) {
+      menuInfoMap.set(mi.id, {
+        name: mi.name,
+        categoryName: mi.category?.name || 'OTHERS',
+      });
+    }
+
+    const perfOrderItemsByTxId = new Map<number, OrderItem[]>();
+    if (transactions.length > 0) {
+      const txIds = transactions.map((t) => t.id);
+      const CHUNK = 2000;
+      for (let i = 0; i < txIds.length; i += CHUNK) {
+        const chunk = txIds.slice(i, i + CHUNK);
+        const rows = await this.orderItemRepository.find({
+          where: { transactionId: In(chunk), status: Not(OrderItemStatus.CANCELLED) },
+          select: ['id', 'transactionId', 'menuItemId', 'customName', 'note', 'bundleGroupId', 'quantity', 'priceAtOrder'],
+        });
+        for (const oi of rows) {
+          if (!oi.transactionId) continue;
+          const list = perfOrderItemsByTxId.get(oi.transactionId);
+          if (list) list.push(oi);
+          else perfOrderItemsByTxId.set(oi.transactionId, [oi]);
+        }
+      }
+    }
 
     const tableStats: Record<string, { billiard: number; cafe: number; total: number; count: number; type: 'BILLIARD' | 'CAFE' | 'PLAYSTATION' }> = {};
     transactions.forEach(tx => {
@@ -356,7 +385,8 @@ export class ReportService {
       };
       
       const billiard = Number(tx.billiardTotal || 0);
-      const cafe = (tx.orderItems || []).reduce((sum, oi) => sum + (Number(oi.quantity) * Number(oi.priceAtOrder)), 0);
+      const txItems = perfOrderItemsByTxId.get(tx.id) || [];
+      const cafe = txItems.reduce((sum, oi) => sum + (Number(oi.quantity) * Number(oi.priceAtOrder)), 0);
       
       tableStats[tName].billiard += billiard;
       tableStats[tName].cafe += cafe;
@@ -375,7 +405,7 @@ export class ReportService {
     const staffAudit = await Promise.all(waiterSales.map(async (u: any) => {
       const staffTxs = transactions.filter(tx => tx.createdByUserId === u.id);
       const totalTxs = staffTxs.length;
-      const bundleTxs = staffTxs.filter(tx => (tx.orderItems || []).some(oi => oi.bundleGroupId || oi.note?.includes('PACKAGE'))).length;
+      const bundleTxs = staffTxs.filter(tx => (perfOrderItemsByTxId.get(tx.id) || []).some(oi => oi.bundleGroupId || oi.note?.includes('PACKAGE'))).length;
       
       let totalRevenue = 0;
       let billiardTotal = 0;
@@ -386,23 +416,27 @@ export class ReportService {
       staffTxs.forEach(tx => {
         const bTotal = Number(tx.billiardTotal || 0);
         billiardTotal += bTotal;
+        const txItems = perfOrderItemsByTxId.get(tx.id) || [];
+        let txCafeSum = 0;
         
-        tx.orderItems?.forEach(oi => {
+        txItems.forEach(oi => {
           const price = Number(oi.priceAtOrder) * Number(oi.quantity);
           cafeTotal += price;
+          txCafeSum += price;
 
           const isPackage = oi.bundleGroupId || oi.note?.includes('PACKAGE');
-          const itemName = oi.menuItem?.name || oi.customName || 'Unknown Item';
+          const mInfo = oi.menuItemId ? menuInfoMap.get(oi.menuItemId) : undefined;
+          const itemName = mInfo?.name || oi.customName || 'Unknown Item';
           
           if (isPackage) {
             packages[itemName] = (packages[itemName] || 0) + Number(oi.quantity);
           } else {
-            const catName = oi.menuItem?.category?.name || 'OTHERS';
+            const catName = mInfo?.categoryName || 'OTHERS';
             if (!categories[catName]) categories[catName] = {};
             categories[catName][itemName] = (categories[catName][itemName] || 0) + Number(oi.quantity);
           }
         });
-        totalRevenue += (bTotal + (tx.orderItems || []).reduce((sum, oi) => sum + (Number(oi.priceAtOrder) * Number(oi.quantity)), 0));
+        totalRevenue += (bTotal + txCafeSum);
       });
 
       return {
@@ -1035,37 +1069,125 @@ export class ReportService {
         ? this.parseDate(endQuery, new Date(), true)
         : endQuery;
 
-    // 1. Fetch Transactions in range (based on createdAt for full coverage)
+    // 0. Check 30-second in-memory cache to avoid hammering DB on repeated clicks/refreshes
+    const cacheKey = `${start.toISOString()}_${end.toISOString()}`;
+    const nowCache = Date.now();
+    for (const [k, v] of this.detailedReportCache.entries()) {
+      if (v.expiresAt <= nowCache) this.detailedReportCache.delete(k);
+    }
+    const cachedReport = this.detailedReportCache.get(cacheKey);
+    if (cachedReport && cachedReport.expiresAt > nowCache) {
+      return cachedReport.data;
+    }
+
+    // ⚡ SQL AGGREGATION FAST PATH untuk rentang > 45 hari (mis. 3 bulan, 6 bulan, 1 tahun):
+    // Agregasi langsung di PostgreSQL (SUM/GROUP BY) — hanya mengembalikan ~200 baris ringkasan
+    // ke Node.js (< 2MB RAM, < 200ms) agar kasir tidak pernah lemot/down saat tarik data 1 tahun!
+    const rangeDays = (end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24);
+    if (rangeDays > 45) {
+      const sqlPayload = await this.getDetailedRevenueReportSqlAggregated(start, end);
+      this.detailedReportCache.set(cacheKey, {
+        data: sqlPayload,
+        expiresAt: Date.now() + 60_000, // 60s cache untuk laporan jangka panjang
+      });
+      return sqlPayload;
+    }
+
+    // 1. Fetch Transactions in range — ONLY 1:1 ManyToOne relations (NO Cartesian JOIN on payments/orderItems!)
     const transactions = await this.transactionRepository.find({
       where: {
         createdAt: Between(start, end),
         status: Not(TransactionStatus.CANCELLED),
       },
-      relations: [
-        'table',
-        'cafeTable',
-        'payments',
-        'orderItems',
-        'orderItems.menuItem',
-        'createdBy',
-        'member',
-      ],
+      relations: ['table', 'cafeTable', 'createdBy'],
     });
 
-    // 2. Fetch Order Items in range (based on createdAt - order time)
+    const processedTxIds = new Set<number>();
+    const txStatusById = new Map<number, TransactionStatus>();
+    transactions.forEach((tx) => {
+      processedTxIds.add(tx.id);
+      txStatusById.set(tx.id, tx.status);
+    });
+
+    // 1b. Fetch TransactionPayments in flat chunked queries (ZERO Cartesian multiplication!)
+    const paymentsByTxId = new Map<number, TransactionPayment[]>();
+    if (transactions.length > 0) {
+      const paymentRepo = this.transactionRepository.manager.getRepository(TransactionPayment);
+      const allTxIds = transactions.map((t) => t.id);
+      const CHUNK_SIZE = 2000;
+      for (let i = 0; i < allTxIds.length; i += CHUNK_SIZE) {
+        const chunk = allTxIds.slice(i, i + CHUNK_SIZE);
+        const chunkPayments = await paymentRepo.find({
+          where: { transactionId: In(chunk) },
+          select: ['id', 'transactionId', 'paymentMethod', 'totalPaid'],
+        });
+        for (const p of chunkPayments) {
+          const list = paymentsByTxId.get(p.transactionId);
+          if (list) list.push(p);
+          else paymentsByTxId.set(p.transactionId, [p]);
+        }
+      }
+    }
+
+    // 2. Fetch Menu Catalog ONCE (~100 rows) and precompute Unit HPP Map (avoids 20,000 x 6 recipe JOIN explosion!)
+    const allMenus = await this.menuItemRepository.find({
+      relations: ['productFinance', 'recipes', 'recipes.ingredient'],
+    });
+    const menuPriceById = new Map<number, number>();
+    const menuNameById = new Map<number, string>();
+    const unitHppByMenuId = new Map<number, number>();
+    for (const m of allMenus) {
+      menuPriceById.set(m.id, Number(m.price || 0));
+      menuNameById.set(m.id, m.name);
+      let unitHpp = 0;
+      if (m.recipes && m.recipes.length > 0) {
+        unitHpp = m.recipes.reduce((sum: number, r: any) => {
+          if (r.ingredient) {
+            const factor = this.getConversionFactor(r.unit, r.ingredient.unit);
+            const yieldFactor = (Number(r.ingredient.yieldPercentage) || 100) / 100;
+            return (
+              sum +
+              (Number(r.quantity) * Number(r.ingredient.costPrice || 0) * factor) /
+                yieldFactor
+            );
+          }
+          return sum;
+        }, 0);
+      }
+      if (unitHpp === 0 && m.productFinance?.baseHpp) {
+        unitHpp = Number(m.productFinance.baseHpp || 0);
+      }
+      unitHppByMenuId.set(m.id, unitHpp);
+    }
+
+    // 2b. Fetch Order Items flat (NO heavy nested JOINs!)
     const orderItems = await this.orderItemRepository.find({
       where: {
         createdAt: Between(start, end),
         status: Not(OrderItemStatus.CANCELLED),
       },
-      relations: [
-        'menuItem',
-        'menuItem.productFinance',
-        'menuItem.recipes',
-        'menuItem.recipes.ingredient',
-        'transaction',
+      select: [
+        'id',
+        'transactionId',
+        'menuItemId',
+        'customName',
+        'note',
+        'quantity',
+        'priceAtOrder',
+        'isPaid',
+        'createdAt',
       ],
     });
+
+    // Index orderItems by transactionId for unpaid transaction preview
+    const orderItemsByTxId = new Map<number, OrderItem[]>();
+    for (const item of orderItems) {
+      if (item.transactionId) {
+        const list = orderItemsByTxId.get(item.transactionId);
+        if (list) list.push(item);
+        else orderItemsByTxId.set(item.transactionId, [item]);
+      }
+    }
 
     // 3. Aggregate By Hour
     const hourlyData: Record<
@@ -1098,21 +1220,16 @@ export class ReportService {
       hourlyData[hour].count += 1;
     });
 
-    // Cafe revenue grouped by OrderItem createdAt hour (Local)
-    // Note: We need to be careful not to double count cafe revenue already in tx.cafeTotal
+    // Cafe revenue grouped by OrderItem createdAt hour (Local) — O(1) Set lookup
     orderItems.forEach((item) => {
-      const isActuallyPaid = item.isPaid || (item.transaction && item.transaction.status !== TransactionStatus.UNPAID);
+      const txStatus = item.transactionId ? txStatusById.get(item.transactionId) : undefined;
+      const isActuallyPaid =
+        item.isPaid || (txStatus !== undefined && txStatus !== TransactionStatus.UNPAID);
       if (!isActuallyPaid) return;
 
       const hour = getLocalHour(new Date(item.createdAt));
-      
-      // If item is linked to a transaction we already processed, 
-      // we only add to hourlyData[hour].cafe if it wasn't already added.
-      // Actually, the previous logic was better at separating standalone vs billiard-linked.
-      
-      const txId = item.transaction?.id;
-      const isLinkedToProcessedTx = txId && transactions.some(t => t.id === txId);
-      
+      const isLinkedToProcessedTx = item.transactionId ? processedTxIds.has(item.transactionId) : false;
+
       if (!isLinkedToProcessedTx) {
         hourlyData[hour].cafe += Number(item.quantity) * Number(item.priceAtOrder);
       }
@@ -1130,10 +1247,11 @@ export class ReportService {
     let totalOccupancyMinutes = 0;
 
     transactions.forEach((tx) => {
-      // 4.1 Payment Distribution (Authoritative source: payments relation)
+      // 4.1 Payment Distribution (Authoritative source: chunked payments map)
       const txPayments: { method: string; amount: number }[] = [];
-      if (tx.payments && tx.payments.length > 0) {
-        tx.payments.forEach((p) => {
+      const linkedPayments = paymentsByTxId.get(tx.id);
+      if (linkedPayments && linkedPayments.length > 0) {
+        linkedPayments.forEach((p) => {
           txPayments.push({
             method: p.paymentMethod,
             amount: Number(p.totalPaid),
@@ -1244,12 +1362,12 @@ export class ReportService {
     // 4.3 Reward Analytics
     orderItems.forEach((item) => {
       if (
-        item.priceAtOrder === 0 &&
+        Number(item.priceAtOrder) === 0 &&
         (item.customName?.includes('[RWD]') || item.note?.includes('POIN'))
       ) {
         totalRewardCount += Number(item.quantity || 0);
-        totalRewardValue +=
-          Number(item.quantity || 0) * Number(item.menuItem?.price || 0);
+        const menuPrice = item.menuItemId ? menuPriceById.get(item.menuItemId) || 0 : 0;
+        totalRewardValue += Number(item.quantity || 0) * menuPrice;
       }
     });
 
@@ -1263,48 +1381,27 @@ export class ReportService {
       }
     });
 
-    // 4.4 COGS (HPP Bahan Makanan & Minuman Terjual)
+    // 4.4 COGS (HPP Bahan Makanan & Minuman Terjual) — O(1) lookup via precomputed unitHppByMenuId
     let totalCogs = 0;
+    let totalCafeRevenue = 0;
     orderItems.forEach((item) => {
+      const txStatus = item.transactionId ? txStatusById.get(item.transactionId) : undefined;
       const isActuallyPaid =
-        item.isPaid ||
-        (item.transaction &&
-          item.transaction.status !== TransactionStatus.UNPAID);
+        item.isPaid || (txStatus !== undefined && txStatus !== TransactionStatus.UNPAID);
       if (!isActuallyPaid) return;
 
       const qty = Number(item.quantity || 0);
       if (qty <= 0) return;
 
-      const menuItem = item.menuItem;
-      if (!menuItem) return;
+      totalCafeRevenue += qty * Number(item.priceAtOrder || 0);
 
-      let unitHpp = 0;
-      if (menuItem.recipes && menuItem.recipes.length > 0) {
-        unitHpp = menuItem.recipes.reduce((sum: number, r: any) => {
-          if (r.ingredient) {
-            const factor = this.getConversionFactor(r.unit, r.ingredient.unit);
-            const yieldFactor =
-              (Number(r.ingredient.yieldPercentage) || 100) / 100;
-            return (
-              sum +
-              (Number(r.quantity) *
-                Number(r.ingredient.costPrice || 0) *
-                factor) /
-                yieldFactor
-            );
-          }
-          return sum;
-        }, 0);
+      if (item.menuItemId) {
+        const unitHpp = unitHppByMenuId.get(item.menuItemId) || 0;
+        totalCogs += qty * unitHpp;
       }
-
-      if (unitHpp === 0 && menuItem.productFinance?.baseHpp) {
-        unitHpp = Number(menuItem.productFinance.baseHpp || 0);
-      }
-
-      totalCogs += qty * unitHpp;
     });
 
-    return {
+    const resultPayload = {
       startTime: start,
       endTime: end,
       hourly: Object.entries(hourlyData).map(([hour, data]) => ({
@@ -1320,12 +1417,7 @@ export class ReportService {
         totalPlaystation: transactions
           .filter((tx) => tx.type !== 'TOPUP' && tx.status !== TransactionStatus.UNPAID && tx.table?.stationType === 'PLAYSTATION')
           .reduce((s, t) => s + Number(t.billiardTotal || 0), 0),
-        totalCafe: orderItems
-          .filter(i => i.isPaid || (i.transaction && i.transaction.status !== TransactionStatus.UNPAID))
-          .reduce(
-            (s, i) => s + Number(i.quantity) * Number(i.priceAtOrder),
-            0,
-          ),
+        totalCafe: totalCafeRevenue,
         totalCogs: Math.round(totalCogs),
         totalTopUp: transactions
           .filter((tx) => tx.type === 'TOPUP' && tx.status !== TransactionStatus.UNPAID)
@@ -1378,6 +1470,7 @@ export class ReportService {
           transactions.length > 0 ? transactions[0].businessDayId : null,
         transactions: transactions
           .filter((tx) => tx.status !== TransactionStatus.PAID)
+          .slice(0, 200)
           .map(tx => ({
             id: tx.id,
             invoiceNumber: tx.invoiceNumber,
@@ -1390,8 +1483,8 @@ export class ReportService {
             tableName: tx.table?.tableName || tx.cafeTable?.tableName || 'Tanpa Meja',
             durationMinutes: tx.startTime && tx.updatedAt ? Math.max(0, Math.round((tx.updatedAt.getTime() - tx.startTime.getTime()) / 60000)) : 0,
             orders: (() => {
-              const items = (tx.orderItems || []).map(oi => ({
-                name: oi.menuItem?.name || oi.customName || 'Item',
+              const items = (orderItemsByTxId.get(tx.id) || []).map(oi => ({
+                name: (oi.menuItemId ? menuNameById.get(oi.menuItemId) : null) || oi.customName || 'Item',
                 qty: Number(oi.quantity),
                 price: Number(oi.priceAtOrder)
               }));
@@ -1448,15 +1541,16 @@ export class ReportService {
             const staffTransactions = transactions.filter(
               (tx) => (tx.createdBy?.name || 'System') === name && tx.status !== TransactionStatus.UNPAID,
             );
-            const staffCafeItems = orderItems.filter((oi) =>
-              staffTransactions.some((tx) =>
-                tx.orderItems?.some((ti) => ti.id === oi.id),
-              ),
-            );
-            const staffCafe = staffCafeItems.reduce(
-              (s, i) => s + Number(i.quantity) * Number(i.priceAtOrder),
-              0,
-            );
+            const staffTxIds = new Set<number>(staffTransactions.map((tx) => tx.id));
+            let staffCafe = 0;
+            for (const txId of staffTxIds) {
+              const items = orderItemsByTxId.get(txId);
+              if (items) {
+                for (const i of items) {
+                  staffCafe += Number(i.quantity) * Number(i.priceAtOrder);
+                }
+              }
+            }
 
             const stabilizedRph = totalHours > 0.2 
               ? (revenue / totalHours) 
@@ -1515,6 +1609,444 @@ export class ReportService {
           .getRawMany();
         return members;
       })(),
+    };
+
+    this.detailedReportCache.set(cacheKey, {
+      data: resultPayload,
+      expiresAt: Date.now() + 30_000,
+    });
+    return resultPayload;
+  }
+
+  /**
+   * Pure SQL-Aggregated Detailed Revenue Report untuk rentang panjang (> 45 hari s/d 1+ tahun).
+   * Semua penjumlahan (SUM/COUNT/GROUP BY) dikerjakan langsung oleh PostgreSQL sehingga
+   * RAM Node.js tetap < 2MB dan kasir tidak pernah terganggu meski tarik data 1 tahun penuh.
+   */
+  private async getDetailedRevenueReportSqlAggregated(start: Date, end: Date) {
+    const paymentRepo = this.transactionRepository.manager.getRepository(TransactionPayment);
+
+    const [
+      summaryRaw,
+      hourlyRaw,
+      paymentRows,
+      orderItemsByMenuRaw,
+      rewardRaw,
+      tableUsageRaw,
+      staffRaw,
+      unpaidTxs,
+      allMenus,
+      hourlyForecastRes,
+      churnRiskMembers,
+    ] = await Promise.all([
+      // 1. Global Transaction Summary (1 baris)
+      this.transactionRepository
+        .createQueryBuilder('t')
+        .leftJoin('t.table', 'tbl')
+        .select(
+          `COALESCE(SUM(CASE WHEN t.type != 'TOPUP' AND t.status != 'UNPAID' AND (tbl."stationType" IS NULL OR tbl."stationType" != 'PLAYSTATION') THEN t."billiardTotal" ELSE 0 END), 0)`,
+          'totalBilliard',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type != 'TOPUP' AND t.status != 'UNPAID' AND tbl."stationType" = 'PLAYSTATION' THEN t."billiardTotal" ELSE 0 END), 0)`,
+          'totalPlaystation',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type = 'TOPUP' AND t.status != 'UNPAID' THEN t."grandTotal" ELSE 0 END), 0)`,
+          'totalTopUp',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.status != 'UNPAID' THEN t."grandTotal" ELSE 0 END), 0)`,
+          'grossRevenue',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type != 'TOPUP' AND t.status != 'UNPAID' THEN t."vatAmount" ELSE 0 END), 0)`,
+          'totalVat',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type != 'TOPUP' AND t.status != 'UNPAID' THEN t."serviceChargeAmount" ELSE 0 END), 0)`,
+          'totalServiceCharge',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type != 'TOPUP' AND t.status != 'UNPAID' THEN t."discountAmount" ELSE 0 END), 0)`,
+          'totalDiscount',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type != 'TOPUP' AND t.status != 'UNPAID' THEN t."roundingAmount" ELSE 0 END), 0)`,
+          'totalRounding',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type != 'TOPUP' THEN COALESCE(t."vatAmount", 0) + COALESCE(t."serviceChargeAmount", 0) ELSE 0 END), 0)`,
+          'taxServiceRevenue',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.status != 'UNPAID' THEN COALESCE(t."awardedPoints", 0) ELSE 0 END), 0)`,
+          'totalAwardedPoints',
+        )
+        .addSelect(
+          `COUNT(CASE WHEN t.status != 'UNPAID' THEN 1 END)`,
+          'transactionCount',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.status != 'UNPAID' AND t."memberId" IS NOT NULL THEN t."grandTotal" ELSE 0 END), 0)`,
+          'memberRevenue',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.status != 'PAID' THEN GREATEST(0, COALESCE(t."grandTotal", 0) - COALESCE(t."paidAmount", 0)) ELSE 0 END), 0)`,
+          'unpaidAmount',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type != 'TOPUP' AND t."startTime" IS NOT NULL THEN GREATEST(0, EXTRACT(EPOCH FROM (t."updatedAt" - t."startTime")) / 60.0) ELSE 0 END), 0)`,
+          'totalOccupancyMinutes',
+        )
+        .addSelect(`MAX(t."businessDayId")`, 'currentBusinessDayId')
+        .where('t."createdAt" BETWEEN :start AND :end', { start, end })
+        .andWhere('t.status != :cancelled', { cancelled: TransactionStatus.CANCELLED })
+        .getRawOne(),
+
+      // 2. Hourly Breakdown (maks 24 baris)
+      this.transactionRepository
+        .createQueryBuilder('t')
+        .select(`EXTRACT(HOUR FROM COALESCE(t."startTime", t."createdAt"))`, 'hour')
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type != 'TOPUP' THEN t."billiardTotal" ELSE 0 END), 0)`,
+          'billiard',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type != 'TOPUP' THEN t."cafeTotal" ELSE 0 END), 0)`,
+          'cafe',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type = 'TOPUP' THEN t."grandTotal" ELSE 0 END), 0)`,
+          'topup',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type != 'TOPUP' THEN COALESCE(t."vatAmount", 0) + COALESCE(t."serviceChargeAmount", 0) ELSE 0 END), 0)`,
+          'taxService',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.type != 'TOPUP' THEN t."roundingAmount" ELSE 0 END), 0)`,
+          'rounding',
+        )
+        .addSelect('COUNT(t.id)', 'count')
+        .where('t."createdAt" BETWEEN :start AND :end', { start, end })
+        .andWhere('t.status NOT IN (:...excluded)', {
+          excluded: [TransactionStatus.CANCELLED, TransactionStatus.UNPAID],
+        })
+        .groupBy(`EXTRACT(HOUR FROM COALESCE(t."startTime", t."createdAt"))`)
+        .getRawMany(),
+
+      // 3. Payment Method Totals (maks ~10 baris)
+      paymentRepo
+        .createQueryBuilder('p')
+        .innerJoin('transactions', 't', 't.id = p."transactionId"')
+        .select(`UPPER(COALESCE(p."paymentMethod", 'CASH'))`, 'method')
+        .addSelect(`COALESCE(SUM(p."totalPaid"), 0)`, 'total')
+        .addSelect('COUNT(p.id)', 'count')
+        .where('t."createdAt" BETWEEN :start AND :end', { start, end })
+        .andWhere('t.status != :cancelled', { cancelled: TransactionStatus.CANCELLED })
+        .groupBy(`UPPER(COALESCE(p."paymentMethod", 'CASH'))`)
+        .getRawMany(),
+
+      // 4. Order Items grouped by menuItemId (maks ~150 baris) untuk Total Cafe & HPP/COGS
+      this.orderItemRepository
+        .createQueryBuilder('oi')
+        .leftJoin('oi.transaction', 't')
+        .select('oi."menuItemId"', 'menuItemId')
+        .addSelect('COALESCE(SUM(oi.quantity), 0)', 'totalQty')
+        .addSelect('COALESCE(SUM(oi.quantity * oi."priceAtOrder"), 0)', 'totalRevenue')
+        .where('oi."createdAt" BETWEEN :start AND :end', { start, end })
+        .andWhere('oi.status != :cancelled', { cancelled: OrderItemStatus.CANCELLED })
+        .andWhere(`(oi."isPaid" = true OR (t.id IS NOT NULL AND t.status != 'UNPAID'))`)
+        .groupBy('oi."menuItemId"')
+        .getRawMany(),
+
+      // 5. Reward Items Aggregate (1 baris)
+      this.orderItemRepository
+        .createQueryBuilder('oi')
+        .leftJoin('oi.menuItem', 'm')
+        .select('COALESCE(SUM(oi.quantity), 0)', 'rewardCount')
+        .addSelect('COALESCE(SUM(oi.quantity * COALESCE(m.price, 0)), 0)', 'rewardValue')
+        .where('oi."createdAt" BETWEEN :start AND :end', { start, end })
+        .andWhere('oi.status != :cancelled', { cancelled: OrderItemStatus.CANCELLED })
+        .andWhere('oi."priceAtOrder" = 0')
+        .andWhere(`(oi."customName" LIKE '%[RWD]%' OR oi.note LIKE '%POIN%')`)
+        .getRawOne(),
+
+      // 6. Table Usage Summary (maks ~30 baris)
+      this.transactionRepository
+        .createQueryBuilder('t')
+        .leftJoin('t.table', 'tbl')
+        .leftJoin('t.cafeTable', 'ctbl')
+        .select(`COALESCE(tbl."tableName", ctbl."tableName")`, 'tableName')
+        .addSelect(`CASE WHEN tbl.id IS NOT NULL THEN 'BILLIARD' ELSE 'CAFE' END`, 'type')
+        .addSelect('COUNT(t.id)', 'count')
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.status != 'UNPAID' THEN t."grandTotal" ELSE 0 END), 0)`,
+          'revenue',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.status != 'UNPAID' THEN t."billiardTotal" ELSE 0 END), 0)`,
+          'billiardRevenue',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.status != 'UNPAID' THEN t."cafeTotal" ELSE 0 END), 0)`,
+          'cafeRevenue',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t."startTime" IS NOT NULL THEN GREATEST(0, EXTRACT(EPOCH FROM (t."updatedAt" - t."startTime")) / 60.0) ELSE 0 END), 0)`,
+          'duration',
+        )
+        .where('t."createdAt" BETWEEN :start AND :end', { start, end })
+        .andWhere('t.status != :cancelled', { cancelled: TransactionStatus.CANCELLED })
+        .andWhere(`t.type != 'TOPUP'`)
+        .andWhere('(tbl.id IS NOT NULL OR ctbl.id IS NOT NULL)')
+        .groupBy(`COALESCE(tbl."tableName", ctbl."tableName")`)
+        .addGroupBy(`CASE WHEN tbl.id IS NOT NULL THEN 'BILLIARD' ELSE 'CAFE' END`)
+        .getRawMany(),
+
+      // 7. Staff Performance Summary (maks ~30 baris)
+      this.transactionRepository
+        .createQueryBuilder('t')
+        .leftJoin('t.createdBy', 'u')
+        .select(`COALESCE(u.name, 'System')`, 'name')
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.status != 'UNPAID' THEN t."grandTotal" ELSE 0 END), 0)`,
+          'revenue',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.status != 'UNPAID' AND t.type != 'TOPUP' THEN t."billiardTotal" ELSE 0 END), 0)`,
+          'billiard',
+        )
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t.status != 'UNPAID' AND t.type != 'TOPUP' THEN t."cafeTotal" ELSE 0 END), 0)`,
+          'cafe',
+        )
+        .addSelect(`COUNT(CASE WHEN t.status != 'UNPAID' THEN 1 END)`, 'txCount')
+        .addSelect(
+          `COALESCE(SUM(CASE WHEN t."startTime" IS NOT NULL THEN GREATEST(0, EXTRACT(EPOCH FROM (t."updatedAt" - t."startTime")) / 3600.0) ELSE 0 END), 0)`,
+          'totalHours',
+        )
+        .addSelect(`COALESCE(AVG(COALESCE(t."kasirRating", 5)), 5)`, 'avgRating')
+        .where('t."createdAt" BETWEEN :start AND :end', { start, end })
+        .andWhere('t.status != :cancelled', { cancelled: TransactionStatus.CANCELLED })
+        .andWhere(`t.type != 'TOPUP'`)
+        .groupBy(`COALESCE(u.name, 'System')`)
+        .getRawMany(),
+
+      // 8. Unpaid Transactions Preview (dibatasi 100 terbaru)
+      this.transactionRepository.find({
+        where: {
+          createdAt: Between(start, end),
+          status: Not(In([TransactionStatus.PAID, TransactionStatus.CANCELLED])),
+        },
+        relations: ['table', 'cafeTable'],
+        order: { createdAt: 'DESC' },
+        take: 100,
+      }),
+
+      // 9. Menu Catalog untuk HPP per menuItemId (~100 baris)
+      this.menuItemRepository.find({
+        relations: ['productFinance', 'recipes', 'recipes.ingredient'],
+      }),
+
+      // 10. Hourly Forecast
+      this.aiService.predictDailyTraffic().catch(() => ({ hourlyTraffic: [] })),
+
+      // 11. Churn Risk Members (top 5)
+      (async () => {
+        const fourteenDaysAgo = new Date();
+        fourteenDaysAgo.setDate(fourteenDaysAgo.getDate() - 14);
+        return this.transactionRepository
+          .createQueryBuilder('t')
+          .innerJoinAndSelect('t.member', 'm')
+          .select('m.id', 'id')
+          .addSelect('m.name', 'name')
+          .addSelect('m.phone', 'phone')
+          .addSelect('MAX(t.createdAt)', 'lastVisit')
+          .groupBy('m.id')
+          .addGroupBy('m.name')
+          .addGroupBy('m.phone')
+          .having('MAX(t.createdAt) < :date', { date: fourteenDaysAgo })
+          .orderBy('MAX(t.createdAt)', 'DESC')
+          .limit(5)
+          .getRawMany();
+      })(),
+    ]);
+
+    // Build Hourly Array (0..23)
+    const hourlyMap = new Map<number, any>();
+    for (let i = 0; i < 24; i++) {
+      hourlyMap.set(i, {
+        hour: i,
+        billiard: 0,
+        cafe: 0,
+        topup: 0,
+        taxService: 0,
+        rounding: 0,
+        count: 0,
+        total: 0,
+      });
+    }
+    for (const r of hourlyRaw) {
+      const h = Number(r.hour);
+      if (hourlyMap.has(h)) {
+        const billiard = Number(r.billiard || 0);
+        const cafe = Number(r.cafe || 0);
+        const topup = Number(r.topup || 0);
+        const taxService = Number(r.taxService || 0);
+        const rounding = Number(r.rounding || 0);
+        hourlyMap.set(h, {
+          hour: h,
+          billiard,
+          cafe,
+          topup,
+          taxService,
+          rounding,
+          count: Number(r.count || 0),
+          total: billiard + cafe + topup + taxService + rounding,
+        });
+      }
+    }
+
+    // Build Payment Methods
+    const paymentMethods: Record<string, number> = {};
+    const paymentCounts: Record<string, number> = {};
+    let totalOmzetCash = 0;
+    let totalMemberUsage = 0;
+    for (const p of paymentRows) {
+      const m = String(p.method || 'CASH').toUpperCase();
+      const amt = Number(p.total || 0);
+      paymentMethods[m] = amt;
+      paymentCounts[m] = Number(p.count || 0);
+      if (m !== 'MEMBER' && m !== 'MEMBERSHIP') {
+        totalOmzetCash += amt;
+      } else {
+        totalMemberUsage += amt;
+      }
+    }
+
+    // Precompute Unit HPP Map & Compute Total Cafe Revenue + Total COGS
+    const unitHppByMenuId = new Map<number, number>();
+    for (const m of allMenus) {
+      let unitHpp = 0;
+      if (m.recipes && m.recipes.length > 0) {
+        unitHpp = m.recipes.reduce((sum: number, r: any) => {
+          if (r.ingredient) {
+            const factor = this.getConversionFactor(r.unit, r.ingredient.unit);
+            const yieldFactor = (Number(r.ingredient.yieldPercentage) || 100) / 100;
+            return (
+              sum +
+              (Number(r.quantity) * Number(r.ingredient.costPrice || 0) * factor) /
+                yieldFactor
+            );
+          }
+          return sum;
+        }, 0);
+      }
+      if (unitHpp === 0 && m.productFinance?.baseHpp) {
+        unitHpp = Number(m.productFinance.baseHpp || 0);
+      }
+      unitHppByMenuId.set(m.id, unitHpp);
+    }
+
+    let totalCafe = 0;
+    let totalCogs = 0;
+    for (const row of orderItemsByMenuRaw) {
+      totalCafe += Number(row.totalRevenue || 0);
+      const mId = Number(row.menuItemId);
+      const qty = Number(row.totalQty || 0);
+      if (mId && qty > 0) {
+        totalCogs += qty * (unitHppByMenuId.get(mId) || 0);
+      }
+    }
+
+    // Build Table Usage Map
+    const tableUsage: Record<string, any> = {};
+    for (const t of tableUsageRaw) {
+      const count = Number(t.count || 0);
+      const duration = Number(t.duration || 0);
+      tableUsage[t.tableName] = {
+        count,
+        duration,
+        revenue: Number(t.revenue || 0),
+        billiardRevenue: Number(t.billiardRevenue || 0),
+        cafeRevenue: Number(t.cafeRevenue || 0),
+        hourlyStats: {},
+        type: t.type,
+        peakHour: 0,
+        avgSessionMinutes: count > 0 ? duration / count : 0,
+      };
+    }
+
+    // Build Staff Performance
+    const staffPerformance = staffRaw.map((s) => {
+      const revenue = Number(s.revenue || 0);
+      const billiard = Number(s.billiard || 0);
+      const cafe = Number(s.cafe || 0);
+      const txCount = Number(s.txCount || 0);
+      const totalHours = Number(s.totalHours || 0);
+      return {
+        name: s.name,
+        revenue,
+        rph: totalHours > 0.2 ? revenue / totalHours : revenue / Math.max(txCount, 1),
+        upsellRatio: billiard > 0 ? cafe / billiard : 0,
+        txCount,
+        avgRating: Number(s.avgRating || 5),
+      };
+    });
+
+    return {
+      startTime: start,
+      endTime: end,
+      hourly: Array.from(hourlyMap.values()),
+      paymentMethods,
+      summary: {
+        totalBilliard: Number(summaryRaw?.totalBilliard || 0),
+        totalPlaystation: Number(summaryRaw?.totalPlaystation || 0),
+        totalCafe,
+        totalCogs: Math.round(totalCogs),
+        totalTopUp: Number(summaryRaw?.totalTopUp || 0),
+        taxServiceRevenue: Number(summaryRaw?.taxServiceRevenue || 0),
+        totalOmzet: totalOmzetCash,
+        grossRevenue: Number(summaryRaw?.grossRevenue || 0),
+        totalVat: Number(summaryRaw?.totalVat || 0),
+        totalServiceCharge: Number(summaryRaw?.totalServiceCharge || 0),
+        totalDiscount: Number(summaryRaw?.totalDiscount || 0),
+        totalRounding: Number(summaryRaw?.totalRounding || 0),
+        totalMemberUsage,
+        totalAwardedPoints: Number(summaryRaw?.totalAwardedPoints || 0),
+        transactionCount: Number(summaryRaw?.transactionCount || 0),
+        paymentCounts,
+        unpaidAmount: Number(summaryRaw?.unpaidAmount || 0),
+        totalRewardCount: Number(rewardRaw?.rewardCount || 0),
+        totalRewardValue: Number(rewardRaw?.rewardValue || 0),
+        tableUsage,
+        totalOccupancyMinutes: Number(summaryRaw?.totalOccupancyMinutes || 0),
+        memberRevenue: Number(summaryRaw?.memberRevenue || 0),
+        currentBusinessDayId: summaryRaw?.currentBusinessDayId
+          ? Number(summaryRaw.currentBusinessDayId)
+          : null,
+        transactions: unpaidTxs.map((tx) => ({
+          id: tx.id,
+          invoiceNumber: tx.invoiceNumber,
+          customerName: tx.customerName,
+          customerPhone: tx.customerPhone,
+          status: tx.status,
+          grandTotal: Number(tx.grandTotal || 0),
+          paidAmount: Number(tx.paidAmount || 0),
+          createdAt: tx.createdAt,
+          tableName: tx.table?.tableName || tx.cafeTable?.tableName || 'Tanpa Meja',
+          durationMinutes:
+            tx.startTime && tx.updatedAt
+              ? Math.max(0, Math.round((tx.updatedAt.getTime() - tx.startTime.getTime()) / 60000))
+              : 0,
+          orders: [],
+        })),
+        staffPerformance,
+      },
+      hourlyForecast: hourlyForecastRes.hourlyTraffic || [],
+      churnRiskMembers,
     };
   }
 

@@ -7,6 +7,7 @@ import {
   Logger,
   ConflictException,
 } from '@nestjs/common';
+import * as crypto from 'crypto';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { RedisService } from '../redis/redis.service';
@@ -90,6 +91,12 @@ export class CafeService {
   ) { }
 
   private itemUpdating = new Set<number>(); // key: orderItemId (mutex untuk status update)
+  // Fallback in-memory dedup (20 detik) jika Redis lambat/tidak tersedia, mencegah double-order saat kasir panik refresh & klik 2x
+  private recentOrderFingerprints = new Map<
+    string,
+    { savedItemIds: number[]; expiresAt: number }
+  >();
+  private inFlightOrderFingerprints = new Set<string>();
 
   async getAllMenuItems(includeInactive = false): Promise<MenuItem[]> {
     const where: any = { deletedAt: IsNull() };
@@ -675,21 +682,77 @@ export class CafeService {
     userName?: string,
     idempotencyKey?: string,
   ): Promise<number[]> {
-    // ── IDEMPOTENCY: check cache ───────────────────────────────────
+    // ── IDEMPOTENCY: check cache (by client key) ───────────────────
     if (idempotencyKey) {
       const cached = await this.redisService.getIdempotency(idempotencyKey);
       if (cached) return (cached as any).savedItemIds || [];
     }
+
+    // ── CONTENT-BASED ANTI-DOUBLE-ORDER FINGERPRINT (tahan refresh browser 20 detik) ──
+    const normalizedSig = [...(menuItems || [])]
+      .map(
+        (i) =>
+          `${i.id ?? ''}:${i.promoId ?? ''}:${i.customName ?? ''}:${Number(i.quantity) || 1}:${(i.note || '').trim().toLowerCase()}`,
+      )
+      .sort()
+      .join('|');
+    const payloadHash = crypto
+      .createHash('sha1')
+      .update(normalizedSig)
+      .digest('hex')
+      .slice(0, 16);
+    const targetScope = transactionId
+      ? `tx_${transactionId}`
+      : `tbl_${tableId || 'walkin'}`;
+    const dedupKey = `order_dedup_${userId || 0}_${targetScope}_${payloadHash}`;
+
+    // Bersihkan cache in-memory yang sudah kedaluwarsa
+    const nowMs = Date.now();
+    for (const [k, v] of this.recentOrderFingerprints.entries()) {
+      if (v.expiresAt <= nowMs) this.recentOrderFingerprints.delete(k);
+    }
+
+    const memHit = this.recentOrderFingerprints.get(dedupKey);
+    if (memHit && memHit.expiresAt > nowMs) {
+      this.logger.warn(
+        `[Anti-Double-Order] Identical order within 20s detected (memory): ${dedupKey}. Returning previous result.`,
+      );
+      return memHit.savedItemIds;
+    }
+
+    const redisDedupHit = await this.redisService
+      .getIdempotency(dedupKey)
+      .catch(() => null);
+    if (redisDedupHit) {
+      this.logger.warn(
+        `[Anti-Double-Order] Identical order within 20s detected (Redis): ${dedupKey}. Returning previous result.`,
+      );
+      return (redisDedupHit as any).savedItemIds || [];
+    }
+
+    if (this.inFlightOrderFingerprints.has(dedupKey)) {
+      this.logger.warn(
+        `[Anti-Double-Order] Identical order is currently in-flight: ${dedupKey}. Blocking duplicate submission.`,
+      );
+      throw new ConflictException(
+        'Pesanan yang sama sedang diproses ke dapur. Mohon tunggu beberapa detik dan jangan klik ulang.',
+      );
+    }
+    this.inFlightOrderFingerprints.add(dedupKey);
+
     // ─────────────────────────────────────────────────────────────
     // --- MUTEX GUARD: Cegah double-order dari user yang sama ---
-    // Kunci per-user+table agar satu user tidak bisa double-submit
-    const mutexKey = `order_${userId}_${tableId || 'walkin'}`;
-    const lockAcquired = await this.redisService.acquireLock(mutexKey, 5000);
+    // Kunci per-user+target selama 15 detik (aman untuk PC spek rendah / Docker)
+    const mutexKey = `order_${userId || 0}_${targetScope}`;
+    const lockAcquired = await this.redisService.acquireLock(mutexKey, 15000);
     if (!lockAcquired) {
+      this.inFlightOrderFingerprints.delete(dedupKey);
       this.logger.warn(
         `Order is already being processed (Redis Lock): ${mutexKey}, skipping redundant request.`,
       );
-      return [];
+      throw new ConflictException(
+        'Pesanan sebelumnya untuk meja ini masih sedang diproses. Mohon tunggu sebentar.',
+      );
     }
 
     // --- PER-ITEM LOCK: Cegah 2 waiter berbeda order item stok rendah bersamaan ---
@@ -1165,19 +1228,14 @@ export class CafeService {
             orderId: `TRX-${resolvedTransactionId}`,
           });
         }
-        // ── AUDIT LOG: Tambah Menu ────────────────────────────────────
+        // ── AUDIT LOG: Tambah Menu (non-blocking agar respon kasir lebih cepat di PC spek rendah) ──
         if (userName && addedItemsSummary.length > 0) {
-          try {
-            const details = `Menambahkan ${addedItemsSummary.join(', ')} ke ${tableName || 'Order'}`;
-            await this.reportService.logAction(
-              'ADD_MENU',
-              userName,
-              details,
-              resolvedTableId || tableId,
+          const details = `Menambahkan ${addedItemsSummary.join(', ')} ke ${tableName || 'Order'}`;
+          this.reportService
+            .logAction('ADD_MENU', userName, details, resolvedTableId || tableId)
+            .catch((e) =>
+              this.logger.warn(`Failed to log ADD_MENU audit: ${e.message}`),
             );
-          } catch (e) {
-            this.logger.warn(`Failed to log ADD_MENU audit: ${e.message}`);
-          }
         }
 
         await this.broadcastTableUpdateByTransactionId(resolvedTransactionId);
@@ -1200,11 +1258,21 @@ export class CafeService {
         });
       }
 
+      // Simpan fingerprint anti-double-order selama 20 detik (in-memory + Redis)
+      this.recentOrderFingerprints.set(dedupKey, {
+        savedItemIds,
+        expiresAt: Date.now() + 20_000,
+      });
+      await this.redisService
+        .setIdempotency(dedupKey, { success: true, savedItemIds }, 20_000)
+        .catch(() => {});
+
       return savedItemIds;
     } catch (err) {
       await queryRunner.rollbackTransaction();
       throw err;
     } finally {
+      this.inFlightOrderFingerprints.delete(dedupKey);
       await queryRunner.release();
       await this.redisService.releaseLock(mutexKey);
       // Release semua per-item locks

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import axios from 'axios';
 import { 
     Search, ShoppingCart, Trash2, Plus, Minus, X, Coffee, Utensils, 
@@ -101,6 +101,7 @@ export default function CafeOrderModal({ isOpen, onClose, tableId, tableName, on
         serviceChargePercentage: 0,
     });
     const [isSubmitting, setIsSubmitting] = useState(false);
+    const submittingRef = useRef(false);
     const [lowBalanceWarning, setLowBalanceWarning] = useState<{
         show: boolean;
         newBalance: number;
@@ -520,10 +521,29 @@ export default function CafeOrderModal({ isOpen, onClose, tableId, tableName, on
             'Konfirmasi Pesanan',
             `${hasKitchenItems ? 'Kirim' : 'Simpan'} ${cart.reduce((a, b) => a + b.quantity, 0)} item ${hasKitchenItems ? 'ke dapur ' : ''}untuk Meja ${tableId}?${isMemberSession ? `\n\nEstimasi tagihan (incl. pajak): Rp ${estimatedTotal.toLocaleString()}` : ''}`
         );
-        if (!confirmed || isSubmitting) return;
+        if (!confirmed || isSubmitting || submittingRef.current) return;
 
+        submittingRef.current = true;
         setIsSubmitting(true);
-        const idempotencyKey = generateIdempotencyKey('cafe_order', user?.id);
+
+        // Buat idempotencyKey yang tahan refresh browser (berbasis isi keranjang + meja dalam jendela 25 detik)
+        const cartFingerprint = [...cart]
+            .map(i => `${i.isPromo ? `p${i.promoId}` : `m${i.id}`}:${i.quantity}:${(i.note || '').trim().toLowerCase()}`)
+            .sort()
+            .join('|');
+        const storageKey = `voc_order_idem_${cafeTransactionId || tableId}_${user?.id || 0}`;
+        let idempotencyKey = generateIdempotencyKey('cafe_order', user?.id);
+        try {
+            const rawPrev = sessionStorage.getItem(storageKey);
+            if (rawPrev) {
+                const prev = JSON.parse(rawPrev);
+                if (prev.fp === cartFingerprint && Date.now() - prev.ts < 25_000 && prev.key) {
+                    idempotencyKey = prev.key;
+                }
+            }
+            sessionStorage.setItem(storageKey, JSON.stringify({ fp: cartFingerprint, key: idempotencyKey, ts: Date.now() }));
+        } catch {}
+
         try {
             await axios.post(`/cafe/order`, {
                 items: cart.map(i => ({
@@ -536,11 +556,14 @@ export default function CafeOrderModal({ isOpen, onClose, tableId, tableName, on
                 userId: user?.id,
                 idempotencyKey
             });
+            try { sessionStorage.removeItem(storageKey); } catch {}
+            submittingRef.current = false;
             setIsSubmitting(false);
             await showAlert('Berhasil', successMsg, { variant: 'success' });
             if (onSuccess) onSuccess();
             onClose();
         } catch (error: any) {
+            submittingRef.current = false;
             setIsSubmitting(false);
             console.error('Checkout failed:', error);
             const serverMsg: string = error?.response?.data?.message || '';
@@ -599,9 +622,9 @@ export default function CafeOrderModal({ isOpen, onClose, tableId, tableName, on
             {isSubmitting && (
                 <div className="absolute inset-0 z-[9000] bg-slate-900/80 flex flex-col items-center justify-center gap-6">
                     <div className="w-16 h-16 border-4 border-slate-600 border-t-white rounded-full animate-spin" />
-                    <div className="flex flex-col items-center gap-1.5 text-center">
+                    <div className="flex flex-col items-center gap-1.5 text-center px-6">
                         <p className="text-white font-black uppercase tracking-[0.2em] text-base">Mengirim Pesanan...</p>
-                        <p className="text-slate-400 text-xs font-semibold uppercase tracking-widest">Memproses ke dapur</p>
+                        <p className="text-amber-300 text-xs font-bold uppercase tracking-widest">Mohon tunggu &amp; jangan refresh halaman</p>
                     </div>
                 </div>
             )}

@@ -22,6 +22,8 @@ export enum OrderItemStatus {
 }
 
 @Entity('order_items')
+@Index('idx_order_items_created', ['createdAt'])
+@Index('idx_order_items_created_status', ['createdAt', 'status'])
 @Index('idx_order_items_status', ['status'])
 @Index('idx_order_items_transactionId', ['transactionId'])
 // Scalability indexes for 100+ tables

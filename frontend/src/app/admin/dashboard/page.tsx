@@ -791,32 +791,48 @@ export default function AdminDashboard() {
         return `${year}-${month}-${day}T${hours}:${mins}:59`;
     });
 
-    // SWR Data Fetching
-    const { data: summary, mutate: mutateSummary, isLoading: loadingSummary } = useSWR<SummaryData | null>('/reports/summary/daily', fetcher);
-    const { data: stock, mutate: mutateStockHealth, isLoading: loadingStock } = useSWR<Ingredient[]>('/reports/inventory/health', fetcher);
-    const { data: allStock, mutate: mutateIngredients, isLoading: loadingAllStock } = useSWR<Ingredient[]>('/inventory/ingredients', fetcher);
-    const { data: finance, isLoading: loadingFinance } = useSWR<Finance | null>(`/finance/profit?start=${startDate}&end=${endDate}`, fetcher);
-    const { data: itemsPerf, mutate: mutateItems, isLoading: loadingItems } = useSWR<ItemsPerf | null>(`/reports/items-performance?start=${startDate}&end=${endDate}`, fetcher);
-    const { data: expenses, isLoading: loadingExpenses } = useSWR<any[]>(`/finance/expenses?startDate=${startDate}&endDate=${endDate}`, fetcher);
-    const { data: settings, isLoading: loadingSettings } = useSWR<any>('/settings', fetcher);
-    const { data: detailedRevenue, isLoading: loadingDetailed } = useSWR<DetailedRevenue | null>(`/reports/detailed?start=${startDate}&end=${endDate}`, fetcher);
+    const [tab, setTab] = useState<'overview' | 'items' | 'stock' | 'finance' | 'hourly' | 'payroll' | 'analytics' | 'audit' | 'ratings'>('overview');
+    const [draftStartDate, setDraftStartDate] = useState(startDate);
+    const [draftEndDate, setDraftEndDate] = useState(endDate);
+
+    useEffect(() => {
+        setDraftStartDate(startDate);
+        setDraftEndDate(endDate);
+    }, [startDate, endDate]);
+
+    const isDateDirty = draftStartDate !== startDate || draftEndDate !== endDate;
+    const applyDateFilter = () => {
+        if (draftStartDate) setStartDate(draftStartDate);
+        if (draftEndDate) setEndDate(draftEndDate);
+    };
+
+    const swrHeavyOpts = { revalidateOnFocus: false, dedupingInterval: 15000 };
+
+    // SWR Data Fetching (Lazy-loaded per tab agar rentang tanggal panjang tidak membebani server/kasir)
+    const { data: summary, mutate: mutateSummary, isLoading: loadingSummary } = useSWR<SummaryData | null>('/reports/summary/daily', fetcher, swrHeavyOpts);
+    const { data: stock, mutate: mutateStockHealth, isLoading: loadingStock } = useSWR<Ingredient[]>('/reports/inventory/health', fetcher, swrHeavyOpts);
+    const { data: allStock, mutate: mutateIngredients, isLoading: loadingAllStock } = useSWR<Ingredient[]>(tab === 'stock' ? '/inventory/ingredients' : null, fetcher, swrHeavyOpts);
+    const { data: finance, isLoading: loadingFinance } = useSWR<Finance | null>(`/finance/profit?start=${startDate}&end=${endDate}`, fetcher, swrHeavyOpts);
+    const { data: itemsPerf, mutate: mutateItems, isLoading: loadingItems } = useSWR<ItemsPerf | null>((tab === 'overview' || tab === 'items') ? `/reports/items-performance?start=${startDate}&end=${endDate}` : null, fetcher, swrHeavyOpts);
+    const { data: expenses, isLoading: loadingExpenses } = useSWR<any[]>(tab === 'finance' ? `/finance/expenses?startDate=${startDate}&endDate=${endDate}` : null, fetcher, swrHeavyOpts);
+    const { data: settings, isLoading: loadingSettings } = useSWR<any>('/settings', fetcher, swrHeavyOpts);
+    const { data: detailedRevenue, isLoading: loadingDetailed } = useSWR<DetailedRevenue | null>(`/reports/detailed?start=${startDate}&end=${endDate}`, fetcher, swrHeavyOpts);
     
     const payrollMonth = new Date(startDate).getMonth() + 1;
     const payrollYear = new Date(startDate).getFullYear();
-    const { data: payrollStats, isLoading: loadingPayroll } = useSWR<Record<number, PayrollStat>>(`/users/employees/payroll/bulk?month=${payrollMonth}&year=${payrollYear}&includeReleased=true`, fetcher);
-    const { data: payrollRangeStats, isLoading: loadingPayrollRange } = useSWR<Record<number, PayrollStat>>(`/users/employees/payroll/bulk?start=${startDate}&end=${endDate}&includeReleased=true`, fetcher);
-    const { data: payrollHistory, isLoading: loadingPayrollHistory } = useSWR<PayrollRelease[]>('/users/payroll/history', fetcher);
-    const { data: printers, mutate: mutatePrinters } = useSWR<Printer[]>('/settings/printers', fetcher);
-    const { data: shiftsAudit, isLoading: loadingAudit } = useSWR<ShiftAudit[]>(`/reports/shifts/audit?start=${startDate}&end=${endDate}`, fetcher);
-    const { data: auditInsights } = useSWR<any>(`/reports/shifts/audit/insights?start=${startDate}&end=${endDate}`, fetcher);
-    const { data: weeklyTrend } = useSWR<any[]>('/reports/weekly-trend?days=30', fetcher);
+    const { data: payrollStats, isLoading: loadingPayroll } = useSWR<Record<number, PayrollStat>>(tab === 'payroll' ? `/users/employees/payroll/bulk?month=${payrollMonth}&year=${payrollYear}&includeReleased=true` : null, fetcher, swrHeavyOpts);
+    const { data: payrollRangeStats, isLoading: loadingPayrollRange } = useSWR<Record<number, PayrollStat>>(`/users/employees/payroll/bulk?start=${startDate}&end=${endDate}&includeReleased=true`, fetcher, swrHeavyOpts);
+    const { data: payrollHistory, isLoading: loadingPayrollHistory } = useSWR<PayrollRelease[]>(tab === 'payroll' ? '/users/payroll/history' : null, fetcher, swrHeavyOpts);
+    const { data: printers, mutate: mutatePrinters } = useSWR<Printer[]>('/settings/printers', fetcher, swrHeavyOpts);
+    const { data: shiftsAudit, isLoading: loadingAudit } = useSWR<ShiftAudit[]>(tab === 'audit' ? `/reports/shifts/audit?start=${startDate}&end=${endDate}` : null, fetcher, swrHeavyOpts);
+    const { data: auditInsights } = useSWR<any>(tab === 'audit' ? `/reports/shifts/audit/insights?start=${startDate}&end=${endDate}` : null, fetcher, swrHeavyOpts);
+    const { data: weeklyTrend } = useSWR<any[]>((tab === 'overview' || tab === 'analytics') ? '/reports/weekly-trend?days=30' : null, fetcher, swrHeavyOpts);
 
-    const initialLoading = loadingSummary || loadingDetailed || loadingItems || loadingStock || loadingFinance;
+    const initialLoading = loadingSummary || loadingDetailed || loadingFinance;
 
     const [loading, setLoading] = useState(false);
     // const [initialLoading, setInitialLoading] = useState(true); // Removed, SWR handles initial loading
-    const [tab, setTab] = useState<'overview' | 'items' | 'stock' | 'finance' | 'hourly' | 'payroll' | 'analytics' | 'audit' | 'ratings'>('overview');
-    const { data: staffRatings } = useSWR<any>(tab === 'ratings' ? `/reports/staff-ratings?start=${startDate}&end=${endDate}` : null, fetcher);
+    const { data: staffRatings } = useSWR<any>(tab === 'ratings' ? `/reports/staff-ratings?start=${startDate}&end=${endDate}` : null, fetcher, swrHeavyOpts);
     const [ratingPage, setRatingPage] = useState(1);
     const ratingLimit = 10;
 
@@ -1131,9 +1147,9 @@ export default function AdminDashboard() {
                             <div className="flex flex-col sm:flex-row sm:items-center gap-2 bg-white/10  border border-white/20 rounded-xl px-3 py-2 w-full sm:w-auto overflow-hidden">
                                 <input
                                     type="datetime-local"
-                                    value={startDate}
+                                    value={draftStartDate}
                                     onChange={(e) => {
-                                        setStartDate(e.target.value);
+                                        setDraftStartDate(e.target.value);
                                         if (isBusinessDayMode) setIsBusinessDayMode(false); // Manual change breaks auto mode
                                     }}
                                     className="bg-transparent text-xs font-bold text-white outline-none w-full sm:w-[130px] md:w-[140px] [&::-webkit-calendar-picker-indicator]:filter-white focus:outline-none"
@@ -1142,13 +1158,22 @@ export default function AdminDashboard() {
                                 <span className="sm:hidden text-white/50 text-xs text-center border-t border-b border-white/10 py-1 my-1">sampai</span>
                                 <input
                                     type="datetime-local"
-                                    value={endDate}
+                                    value={draftEndDate}
                                     onChange={(e) => {
-                                        setEndDate(e.target.value);
+                                        setDraftEndDate(e.target.value);
                                         if (isBusinessDayMode) setIsBusinessDayMode(false); // Manual change breaks auto mode
                                     }}
                                     className="bg-transparent text-xs font-bold text-white outline-none w-full sm:w-[130px] md:w-[140px] [&::-webkit-calendar-picker-indicator]:filter-white focus:outline-none"
                                 />
+                                {isDateDirty && (
+                                    <button
+                                        type="button"
+                                        onClick={applyDateFilter}
+                                        className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-[11px] uppercase tracking-wider transition-all active:scale-95 shrink-0"
+                                    >
+                                        Terapkan
+                                    </button>
+                                )}
                             </div>
 
                             <button onClick={() => fetchAll()} title="Refresh Data" className="flex items-center justify-center p-2.5 bg-white/10 hover:bg-white/20 border border-white/20 text-white rounded-xl font-bold transition-all shadow-md active:scale-95 w-full sm:w-auto">
@@ -1207,7 +1232,7 @@ export default function AdminDashboard() {
                                 const activeCogs = Number(activeSummary?.totalCogs || 0);
                                 const cogsCost = deductHpp ? activeCogs : 0;
                                 const operatingCost = finance?.operatingOut ?? finance?.totalOut ?? 0;
-                                const payrollCost = Object.values(payrollRangeStats || {}).filter(p => p !== null).reduce((sum, p) => sum + (p.total || 0), 0);
+                                const payrollCost = Object.values(payrollRangeStats || {}).filter(p => p !== null).reduce((sum, p) => sum + Math.max(0, Number(p.total || 0)), 0);
                                 const netProfitEst = totalRevenue - cogsCost - operatingCost - payrollCost;
                                 const profitMarginPct = totalRevenue > 0 ? ((netProfitEst / totalRevenue) * 100).toFixed(1) : '0';
                                 const payrollCashOut = finance?.payrollOut || 0;

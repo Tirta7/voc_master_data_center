@@ -34,6 +34,7 @@ export enum TransactionType {
 }
 
 @Entity('transactions')
+@Index('idx_transactions_created', ['createdAt'])
 @Index('idx_transactions_status_created', ['status', 'createdAt'])
 @Index('idx_transactions_table_created', ['tableId', 'createdAt'])
 @Index('idx_transactions_invoice', ['invoiceNumber'])
