@@ -2590,8 +2590,8 @@ export class ReportService {
       totalSalaryAccrual +
       totalPenalties;
 
-    const hourly = detailed.hourly || [];
-    const maxHourly = Math.max(...hourly.map((h) => h.total), 1);
+    const hourly: any[] = detailed.hourly || [];
+    const maxHourly = Math.max(...hourly.map((h: any) => h.total), 1);
 
     // 2. Prepare Template Data
     const templatePath = path.join(
@@ -2606,7 +2606,7 @@ export class ReportService {
     const source = fs.readFileSync(templatePath, 'utf8');
     const template = handlebars.compile(source);
 
-    const hourlyData = (detailed.hourly || []).map((h) => ({
+    const hourlyData = (detailed.hourly || []).map((h: any) => ({
       hour: String(h.hour).padStart(2, '0'),
       value: fmt(h.total),
       width: h.total === 0 ? 0 : (h.total / maxHourly) * 100,
@@ -2666,10 +2666,10 @@ export class ReportService {
       },
     ];
 
-    const paymentMethodsArr = Object.entries(detailed.paymentMethods).map(
+    const paymentMethodsArr = Object.entries(detailed.paymentMethods || {}).map(
       ([method, amount]) => ({
         method,
-        amount: fmt(amount),
+        amount: fmt(Number(amount || 0)),
         count: (execSum?.paymentCounts || {})[method] || 0,
       }),
     );
@@ -2816,9 +2816,9 @@ export class ReportService {
     const report = await this.getDetailedRevenueReport(startDate, new Date());
     const staffStats = report.summary.staffPerformance;
 
-    const ranked = staffStats.sort((a, b) => b.revenue - a.revenue);
+    const ranked = staffStats.sort((a: any, b: any) => b.revenue - a.revenue);
 
-    return ranked.map((s, index) => {
+    return ranked.map((s: any, index: number) => {
       let badge = 'Standard';
       if (index === 0) badge = 'Revenue King';
       else if (s.upsellRatio > 0.4) badge = 'Upsell Master';
