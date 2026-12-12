@@ -40,6 +40,7 @@ import {
     Store
 } from 'lucide-react';
 import TableQrModal from './TableQrModal';
+import { subscribeGlobalClock } from '@/lib/globalClock';
 
 const PS_MESSAGE_PRESETS = [
     { label: '⏱️ Sisa 10 menit', value: 'Waktu bermain Anda tersisa 10 menit lagi!' },
@@ -265,7 +266,7 @@ interface TableProps {
         id: number;
         tableName: string;
         status: TableStatus;
-        isLightOn: boolean;
+        isLightOn?: boolean;
         category?: string;
         categoryRelation?: any;
         stationType?: 'BILLIARD' | 'PLAYSTATION';
@@ -383,6 +384,7 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
     const [showQrModal, setShowQrModal] = useState(false);
     const [tvLocked, setTvLocked] = useState(false);
     const [tvToggling, setTvToggling] = useState(false);
+    const [isNavigatingBilling, setIsNavigatingBilling] = useState(false);
 
     const handleEmergencyToggle = async () => {
         if (tvToggling) return;
@@ -440,15 +442,10 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
 
     useEffect(() => {
         if (table.status === TableStatus.IN_USE || table.status === TableStatus.WARNING) {
-            let tickCount = 0;
-            
-            const updateTimerAndPrice = () => {
-                // Jangan update sama sekali jika halaman sedang tersembunyi
-                // (misalnya modal menu terbuka di atas) → kurangi beban GPU Android
-                if (document.hidden) return;
-                
-                tickCount++;
-                const now = new Date().getTime();
+            let localTick = 0;
+
+            const updateTimerAndPrice = (now: number) => {
+                localTick++;
 
                 // ── Timer Logic ──────────────────────────────────────
                 if (table.sessionType === 'prepaid' && table.endTime) {
@@ -469,19 +466,14 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
                     setTimeLeft(`${hours.toString().padStart(2, '0')}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`);
 
                     // ── REAL-TIME BILLING: update hanya tiap 5 detik ──
-                    // Mengurangi re-render dari 60x/menit menjadi 12x/menit
-                    // untuk mencegah GPU tearing pada Android tablet
-                    if (tickCount % 5 !== 0) return;
+                    if (localTick % 5 !== 0) return;
 
                     // ── REAL-TIME BILLING (Open Session) ─────────────
-                    // Hitung tagihan estimasi dari ratePerHour × elapsed time
                     const billingDetails = table.activeTransaction?.billingDetails;
                     if (billingDetails && billingDetails.length > 0) {
                         let liveEstimate = 0;
                         let previousSlotsDurationMs = 0;
 
-                        // Untuk setiap slot kecuali slot terakhir → pakai nilai subtotal dari server (sudah selesai)
-                        // Slot terakhir = slot yang sedang aktif → hitung real-time
                         for (let i = 0; i < billingDetails.length; i++) {
                             const slot = billingDetails[i] as any;
                             const isLastSlot = i === billingDetails.length - 1;
@@ -489,10 +481,7 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
                             const rate = Number(slot.ratePerHour || slot.price || 0);
 
                             if (!isLastSlot) {
-                                // Slot sudah selesai → pakai nilai server langsung
                                 liveEstimate += slotSubtotal;
-                                
-                                // Calculate previous slots duration to subtract from total diff
                                 const rawDuration = slot.duration || 0;
                                 let totalMins = 0;
                                 if (typeof rawDuration === 'string') {
@@ -509,14 +498,10 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
                                 }
                                 previousSlotsDurationMs += totalMins * 60 * 1000;
                             } else {
-                                // Slot terakhir (aktif) → hitung dari startTime meja × rate
                                 if (rate > 0 && table.startTime) {
-                                    // Durasi dari awal sesi sampai sekarang (total elapsed)
-                                    // Dikurangi estimasi durasi slot-slot sebelumnya agar tidak double-count
                                     const currentSlotElapsedMs = Math.max(0, diff - previousSlotsDurationMs);
                                     const slotElapsedHours = currentSlotElapsedMs / 3600000;
                                     const slotCost = slotElapsedHours * rate;
-                                    // Gunakan nilai terbesar antara estimasi lokal vs subtotal server
                                     liveEstimate += Math.max(slotCost, slotSubtotal);
                                 } else {
                                     liveEstimate += slotSubtotal;
@@ -524,11 +509,9 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
                             }
                         }
 
-                        // Tambah cafe orders (sudah fixed, tidak perlu hitung ulang)
                         const cafeTotal = Number(table.activeTransaction?.cafeTotal || 0);
                         liveEstimate += cafeTotal;
 
-                        // Anti-flicker: selalu ambil yang lebih besar antara estimasi lokal vs server
                         const serverTotal = Number(table.grandTotal || 0);
                         const bestEstimate = Math.max(liveEstimate, serverTotal);
 
@@ -539,9 +522,8 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
                 }
             };
 
-            updateTimerAndPrice();
-            const interval = setInterval(updateTimerAndPrice, 1000);
-            return () => clearInterval(interval);
+            updateTimerAndPrice(Date.now());
+            return subscribeGlobalClock((nowMs) => updateTimerAndPrice(nowMs));
         } else {
             setTimeLeft('--:--');
         }
@@ -1090,15 +1072,26 @@ const TableCard: React.FC<TableProps> = ({ table, onToggleLight, onStartSession,
 
                                             return (
                                                 <button
-                                                    onClick={() => onBilling(table.id, table.activeTransaction?.id)}
+                                                    disabled={isNavigatingBilling}
+                                                    onClick={() => {
+                                                        if (isNavigatingBilling) return;
+                                                        setIsNavigatingBilling(true);
+                                                        onBilling(table.id, table.activeTransaction?.id);
+                                                    }}
                                                     className={`col-span-2 ${
                                                         isCustomerAtCashier
                                                             ? 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-lg shadow-emerald-500/30 animate-pulse'
                                                             : 'bg-violet-600 hover:bg-violet-700 text-white'
-                                                    } py-2.5 rounded-xl font-bold text-[10px] sm:text-[12px] active:scale-[0.97] transition-all flex items-center justify-center gap-1.5`}
+                                                    } py-2.5 rounded-xl font-bold text-[10px] sm:text-[12px] active:scale-[0.97] transition-all flex items-center justify-center gap-1.5 disabled:opacity-75`}
                                                 >
-                                                    <CreditCard className="w-3.5 h-3.5 shrink-0" />
-                                                    <span className="whitespace-nowrap">BAYAR</span>
+                                                    {isNavigatingBilling ? (
+                                                        <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                                                    ) : (
+                                                        <CreditCard className="w-3.5 h-3.5 shrink-0" />
+                                                    )}
+                                                    <span className="whitespace-nowrap">
+                                                        {isNavigatingBilling ? 'MEMBUKA...' : 'BAYAR'}
+                                                    </span>
                                                 </button>
                                             );
                                         })()

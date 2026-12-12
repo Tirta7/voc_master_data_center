@@ -26,6 +26,7 @@ const ExtendSessionModal: React.FC<ExtendSessionModalProps> = ({ isOpen, onClose
     const [duration, setDuration] = useState<number>(60);
     const [isCustomMode, setIsCustomMode] = useState(false);
     const [loading, setLoading] = useState(false);
+    const submittingRef = useRef(false);
     const [globalSettings, setGlobalSettings] = useState<any>(null);
     const { user } = useAuth();
     const [conflictState, setConflictState] = useState<{
@@ -235,8 +236,6 @@ const ExtendSessionModal: React.FC<ExtendSessionModalProps> = ({ isOpen, onClose
         const extensionCost = isCustomMode ? estimatedCustomPrice : getCurrentPrice(packages.find(p => p.id === selectedPackageId) || { price: 0 });
         return usableBalance >= extensionCost;
     })();
-
-    const submittingRef = useRef(false);
 
     const handleExtend = async (ignore: boolean) => {
         if (!tableId || loading || submittingRef.current) return;

@@ -2938,6 +2938,8 @@ export class BilliardService implements OnModuleInit {
       }
       table.isLightOn = false;
       const savedTable = await this.tableRepository.save(table);
+      // Hapus cache Redis seketika setelah DB tersimpan (sebelum perintah MQTT/TV) agar refresh cepat tidak baca status IN_USE lama
+      await this.clearAllTablesCache();
       await this.attachTransactionData(savedTable);
       (savedTable as any).type = 'billiard';
 
@@ -5386,6 +5388,14 @@ export class BilliardService implements OnModuleInit {
    * Mengambil daftar menu F&B aktif untuk dipesan oleh customer di meja
    */
   async getSelfServiceMenu() {
+    const cacheKey = 'self_service_public_menu_v1';
+    try {
+      const cached = await this.redisService.get(cacheKey);
+      if (cached) {
+        return typeof cached === 'string' ? JSON.parse(cached) : cached;
+      }
+    } catch {}
+
     const rawItems = await this.cafeService.getAllMenuItems(false);
     const validItems = rawItems.filter((i) => !i.isSubRecipe);
 
@@ -5420,10 +5430,16 @@ export class BilliardService implements OnModuleInit {
       count: catItems.length,
     }));
 
-    return {
+    const payload = {
       items,
       categories,
     };
+
+    try {
+      await this.redisService.set(cacheKey, JSON.stringify(payload), 15); // 15s cache for concurrent QR scans
+    } catch {}
+
+    return payload;
   }
 
   /**

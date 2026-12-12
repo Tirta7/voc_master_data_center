@@ -269,9 +269,13 @@ export const RealtimeDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
             setBilliardTables(prev => {
                 const incoming = res.data;
                 if (!Array.isArray(incoming)) return prev;
+                // O(N) lookup map instead of O(N^2) prev.find() — critical for 200++ / 1,000++ tables
+                const prevMap = new Map<number, any>();
+                for (const p of prev) prevMap.set(p.id, p);
+
                 // Merge incoming tables with prev so that active UI state (such as customerAtCashier) isn't wiped out
                 const merged = incoming.map((newT: any) => {
-                    const oldT = prev.find(p => p.id === newT.id);
+                    const oldT = prevMap.get(newT.id);
                     if (!oldT) return newT;
                     // Preserve customerAtCashier if incoming doesn't have it or while same active transaction is still waiting
                     const isSameTx = Boolean(
@@ -429,7 +433,14 @@ export const RealtimeDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
     }, [user]);
 
     const optimisticUpdateTable = useCallback((tableId: number, data: Partial<TableRow>) => {
-        setBilliardTables(prev => prev.map(t => t.id === tableId ? { ...t, ...data } : t));
+        setBilliardTables(prev => {
+            const next = prev.map(t => t.id === tableId ? { ...t, ...data } : t);
+            // Langsung simpan ke localStorage (tanpa tunggu debounce 1 detik) agar refresh cepat tidak menampilkan status lama
+            try {
+                localStorage.setItem('voc_billiard_tables_cache', JSON.stringify(next));
+            } catch {}
+            return next;
+        });
     }, []);
 
     // ── Initial load ───────────────────────────────────────────────────────────
@@ -534,6 +545,8 @@ export const RealtimeDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
         };
     }, [user, refetchBilliard, refetchCafe, refetchWaitingList, refetchSettings]);
 
+    const lastDebtRefetchRef = useRef<number>(0);
+
     // ── MQTT subscriptions ─────────────────────────────────────────────────────
     const handleTableUpdate = useCallback((updated: any) => {
         if (!updated?.id) return;
@@ -556,10 +569,14 @@ export const RealtimeDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
             }
 
             // 3. Handle Updates
+            let nameChanged = false;
             const nextArr = prev.map(t => {
                 // 🛡️ FIX: Match by BOTH id AND type — prevents Cafe Table 4 overwriting Billiard Table 4
                 // when both share the same auto-increment ID (different DB tables = can overlap)
                 if (t.id !== updated.id || (t.type || 'billiard') !== updatedType) return t;
+                if (updated.tableName && updated.tableName !== t.tableName) {
+                    nameChanged = true;
+                }
 
                 // Determine if this is a NEW or UPDATED transaction
                 const oldTxId = t.activeTransaction?.id;
@@ -625,11 +642,15 @@ export const RealtimeDataProvider: React.FC<{ children: React.ReactNode }> = ({ 
                 };
             });
 
-            // ── NEW: Trigger debt count refresh on any table update ──
-            refetchDebtCount();
+            // ── Throttled debt count refresh (max 1x per 10s agar 200+ update meja tidak membanjiri API) ──
+            const nowDebt = Date.now();
+            if (nowDebt - lastDebtRefetchRef.current > 10000) {
+                lastDebtRefetchRef.current = nowDebt;
+                refetchDebtCount();
+            }
 
-            // 4. Re-sort in case a table was renamed or ADD was triggered via fallback UPDATE
-            return sortByName(nextArr);
+            // 4. Hanya re-sort jika nama meja berubah (hindari sort 200-1000 meja di setiap event lampu/status)
+            return nameChanged ? sortByName(nextArr) : nextArr;
         };
 
         if (updatedType === 'billiard') {

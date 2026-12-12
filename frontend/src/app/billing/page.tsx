@@ -177,9 +177,12 @@ function BillingContent() {
         }
     };
 
+    const latestTxIdRef = useRef<number | null>(null);
+    latestTxIdRef.current = transaction?.id ?? null;
+
     const fetchTransaction = useCallback(async () => {
         try {
-            const knownTxId = transactionId || transaction?.id;
+            const knownTxId = transactionId || latestTxIdRef.current;
             const url = knownTxId
                 ? `/transactions/${knownTxId}`
                 : `/transactions/table/${tableId}${tableType ? `?type=${tableType}` : ''}`;
@@ -194,7 +197,7 @@ function BillingContent() {
         } finally {
             setLoading(false);
         }
-    }, [transactionId, tableId, transaction?.id, router, showAlert]);
+    }, [transactionId, tableId, tableType, router, showAlert]);
 
     useEffect(() => {
         if (tableId || transactionId) {

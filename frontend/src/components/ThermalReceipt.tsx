@@ -331,20 +331,29 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
     };
 
     const calculateDuration = (start: any, end: any) => {
-        if (!start || !end) return '0 Hour : 0 Minute : 0 Second';
+        if (!start || !end) return '0 Hour : 0 Minute : 00 Second';
         const diff = Math.max(0, new Date(end).getTime() - new Date(start).getTime());
-        const h = Math.floor(diff / 3600000);
-        const m = Math.floor((diff % 3600000) / 60000);
-        const s = Math.floor((diff % 60000) / 1000);
-        return `${h} Hour : ${m} Minute : ${String(s).padStart(2, '0')} Second`;
+        const totalMins = Math.round(diff / 60000);
+        const h = Math.floor(totalMins / 60);
+        const m = totalMins % 60;
+        return `${h} Hour : ${m} Minute : 00 Second`;
     };
 
     const calculatedDuration = () => {
         if (effectiveBillingDetails && effectiveBillingDetails.length > 0) {
-            const totalMins = effectiveBillingDetails.reduce((sum: number, seg: any) => sum + (Number(seg.duration) || 0), 0);
-            if (totalMins > 0) { 
-                const h = Math.floor(totalMins / 60);
-                const m = totalMins % 60;
+            const totalMins = effectiveBillingDetails.reduce((sum: number, seg: any) => {
+                const raw = seg.duration;
+                if (typeof raw === 'number') return sum + raw;
+                if (typeof raw === 'string') {
+                    const parsed = parseFloat(raw.replace(/[^\d.]/g, ''));
+                    return sum + (isNaN(parsed) ? 0 : parsed);
+                }
+                return sum;
+            }, 0);
+            if (totalMins > 0) {
+                const rounded = Math.round(totalMins);
+                const h = Math.floor(rounded / 60);
+                const m = rounded % 60;
                 return `${h} Hour : ${m} Minute : 00 Second`;
             }
         }
@@ -352,9 +361,17 @@ export default function ThermalReceipt({ tx, settings, isTemporary, cashierName,
         return calculateDuration(startTime, endToUse);
     };
 
-    const displayDuration = tx.sessionDuration && tx.sessionDuration !== '0 Hour : 0 Minute : 0 Second'
-        ? tx.sessionDuration
-        : calculatedDuration();
+    // Prioritaskan total durasi dari rincian segmen/paket agar selalu konsisten dengan daftar item di atasnya
+    const hasSegmentDuration =
+        Array.isArray(effectiveBillingDetails) &&
+        effectiveBillingDetails.some((seg: any) => Number(seg.duration) > 0);
+    const displayDuration = hasSegmentDuration
+        ? calculatedDuration()
+        : (startTime && (endTime || isOngoing))
+        ? calculateDuration(startTime, isOngoing ? new Date() : endTime)
+        : (tx.sessionDuration && tx.sessionDuration !== '0 Hour : 0 Minute : 0 Second'
+            ? tx.sessionDuration
+            : calculatedDuration());
 
     // Payer mapping for items
     const payerMap: Record<number, string> = {};

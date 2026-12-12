@@ -21,6 +21,23 @@ services:
     image: postgres:16-alpine
     container_name: voc_postgres
     restart: unless-stopped
+    # ⚡ PostgreSQL Tuning untuk 200++ meja & laporan 1 tahun+ (default Docker hanya 128MB shared_buffers)
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=512MB"
+      - "-c"
+      - "effective_cache_size=2GB"
+      - "-c"
+      - "work_mem=16MB"
+      - "-c"
+      - "maintenance_work_mem=128MB"
+      - "-c"
+      - "max_connections=150"
+      - "-c"
+      - "random_page_cost=1.1"
+      - "-c"
+      - "checkpoint_completion_target=0.9"
     environment:
       POSTGRES_USER: ${DB_USERNAME:-postgres}
       POSTGRES_PASSWORD: ${DB_PASSWORD:-vocbilliard2024}

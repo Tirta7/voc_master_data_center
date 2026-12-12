@@ -25,7 +25,7 @@ import { AIBroadcastOverlay } from '@/components/AIBroadcastOverlay';
 // import { API_URL } from '@/utils/urlUtils';
 
 // ─── Cafe Table Card ──────────────────────────────────────────────────────────
-function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onClearPaidTable, onCancelItem, onShowQr, selectedItemIds = [], onToggleItem }: any) {
+const CafeTableCard = React.memo(function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onClearPaidTable, onCancelItem, onShowQr, selectedItemIds = [], onToggleItem }: any) {
     const { hasPermission } = useAuth();
     const { t } = useLanguage();
     const [isDetailsOpen, setIsDetailsOpen] = useState(false);
@@ -330,7 +330,7 @@ function CafeTableCard({ table, onOrder, onTransfer, onStart, onCheckout, onClea
             />
         </div>
     );
-}
+});
 
 // ─── Main Page ────────────────────────────────────────────────────────────────
 export default function CafeDashboardPage() {
@@ -823,40 +823,44 @@ export default function CafeDashboardPage() {
                 <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-6">
                     {filteredTables.map((t: any) => (
                         hasPermission('CAFE_CARD_VIEW') ? (
-                            <CafeTableCard
+                            <div
                                 key={t.id}
-                                table={t}
-                                onStart={handleStart}
-                                onCheckout={handleCheckout}
-                                onClearPaidTable={async (id: number, name: string) => {
-                                    const ok = await showConfirm(
-                                        'Kosongkan Meja',
-                                        `Tamu di ${name} sudah selesai dan semua pesanan telah LUNAS? Meja akan kembali ke status TERSEDIA.`,
-                                    );
-                                    if (!ok) return;
-                                    try {
-                                        await axios.post(`/cafe-table/${id}/close`);
-                                        refetchCafe();
-                                    } catch (err: any) {
-                                        showAlert('Gagal', err?.response?.data?.message || 'Gagal mengosongkan meja.', { variant: 'error' });
-                                    }
-                                }}
-                                onCancelItem={handleCancelItem}
-                                onOrder={(id: number) => {
-                                    setOrderTableId(id);
-                                    setIsOrderModalOpen(true);
-                                }}
-                                onTransfer={handleTransfer}
-                                onShowQr={(id: number, name: string) => setQrModalTable({ id, name })}
-                                selectedItemIds={selectedItemIds}
-                                onToggleItem={(itemId: number) => {
-                                    setSelectedItemIds(prev =>
-                                        prev.includes(itemId)
-                                            ? prev.filter(id => id !== itemId)
-                                            : [...prev, itemId]
-                                    );
-                                }}
-                            />
+                                style={{ contentVisibility: 'auto', containIntrinsicSize: '220px 260px' }}
+                            >
+                                <CafeTableCard
+                                    table={t}
+                                    onStart={handleStart}
+                                    onCheckout={handleCheckout}
+                                    onClearPaidTable={async (id: number, name: string) => {
+                                        const ok = await showConfirm(
+                                            'Kosongkan Meja',
+                                            `Tamu di ${name} sudah selesai dan semua pesanan telah LUNAS? Meja akan kembali ke status TERSEDIA.`,
+                                        );
+                                        if (!ok) return;
+                                        try {
+                                            await axios.post(`/cafe-table/${id}/close`);
+                                            refetchCafe();
+                                        } catch (err: any) {
+                                            showAlert('Gagal', err?.response?.data?.message || 'Gagal mengosongkan meja.', { variant: 'error' });
+                                        }
+                                    }}
+                                    onCancelItem={handleCancelItem}
+                                    onOrder={(id: number) => {
+                                        setOrderTableId(id);
+                                        setIsOrderModalOpen(true);
+                                    }}
+                                    onTransfer={handleTransfer}
+                                    onShowQr={(id: number, name: string) => setQrModalTable({ id, name })}
+                                    selectedItemIds={selectedItemIds}
+                                    onToggleItem={(itemId: number) => {
+                                        setSelectedItemIds(prev =>
+                                            prev.includes(itemId)
+                                                ? prev.filter(id => id !== itemId)
+                                                : [...prev, itemId]
+                                        );
+                                    }}
+                                />
+                            </div>
                         ) : null
                     ))}
                 </div>

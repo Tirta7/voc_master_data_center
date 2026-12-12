@@ -45,6 +45,7 @@ const StartSessionModal: React.FC<StartSessionModalProps> = ({ isOpen, onClose, 
     // Member State
     const [isScanning, setIsScanning] = useState(false);
     const [member, setMember] = useState<any>(null);
+    const submittingRef = useRef(false);
 
     const getCustomActiveRateInfo = () => {
         if (!globalSettings) return { price: 0, source: 'Default' };
@@ -365,8 +366,6 @@ const StartSessionModal: React.FC<StartSessionModalProps> = ({ isOpen, onClose, 
             setIsLoading(false);
         }
     };
-
-    const submittingRef = useRef(false);
 
     const handleConfirm = async () => {
         if (isLoading || submittingRef.current) return;

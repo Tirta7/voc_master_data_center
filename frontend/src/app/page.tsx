@@ -546,12 +546,35 @@ export default function Dashboard() {
     }
   }, [showConfirm, user?.id, optimisticUpdateTable, showAlert, refetchBilliard]);
 
+  // Prefetch /billing di background agar tombol BAYAR terasa instan 0ms
+  useEffect(() => {
+    router.prefetch('/billing');
+  }, [router]);
+
   const handleBilling = React.useCallback((id: number, txId?: number) => {
     const query = txId
       ? `?tableId=${id}&type=billiard&transactionId=${txId}`
       : `?tableId=${id}&type=billiard`;
     router.push(`/billing${query}`);
   }, [router]);
+
+  const handleOpenExtend = React.useCallback((id: number) => {
+    const target = tablesRef.current.find((t: any) => t.id === id);
+    setExtendTableId(id);
+    setExtendTableCategory(target?.category);
+    setExtendTableStationType(target?.stationType);
+    setIsExtendModalOpen(true);
+  }, []);
+
+  const handleOpenMove = React.useCallback((id: number) => {
+    setMoveFromTableId(id);
+    setIsMoveModalOpen(true);
+  }, []);
+
+  const handleOpenOrder = React.useCallback((id: number) => {
+    setOrderTableId(id);
+    setIsOrderModalOpen(true);
+  }, []);
 
   const handleForceReset = React.useCallback(async (id: number) => {
     const managerPin = await showConfirm(
@@ -921,30 +944,23 @@ export default function Dashboard() {
             <>
               {filteredTables.map((table) => (
                 hasPermission('BILLIARD_CARD_VIEW') ? (
-                  <TableCard
+                  <div
                     key={table.id}
-                    table={{ ...table, isLightOn: table.isLightOn ?? false }}
-                    onToggleLight={handleToggleLight}
-                    onStartSession={openStartModal}
-                    onStopSession={handleStopSession}
-                    onBilling={handleBilling}
-                    onExtend={(id) => {
-                      setExtendTableId(id);
-                      setExtendTableCategory(table.category);
-                      setExtendTableStationType(table.stationType);
-                      setIsExtendModalOpen(true);
-                    }}
-                    onMove={(id) => {
-                      setMoveFromTableId(id);
-                      setIsMoveModalOpen(true);
-                    }}
-                    onOrder={(id) => {
-                      setOrderTableId(id);
-                      setIsOrderModalOpen(true);
-                    }}
-                    onCancelItem={handleCancelItem}
-                    onForceReset={handleForceReset}
-                  />
+                    style={{ contentVisibility: 'auto', containIntrinsicSize: '260px 300px' }}
+                  >
+                    <TableCard
+                      table={table}
+                      onToggleLight={handleToggleLight}
+                      onStartSession={openStartModal}
+                      onStopSession={handleStopSession}
+                      onBilling={handleBilling}
+                      onExtend={handleOpenExtend}
+                      onMove={handleOpenMove}
+                      onOrder={handleOpenOrder}
+                      onCancelItem={handleCancelItem}
+                      onForceReset={handleForceReset}
+                    />
+                  </div>
                 ) : null
               ))}
               {filteredTables.length === 0 && (
