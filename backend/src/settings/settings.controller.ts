@@ -94,9 +94,16 @@ export class SettingsController {
     };
   }
 
+  private cachedStats: { data: any; expiresAt: number } | null = null;
+
   @Get('stats')
   @UseGuards(AuthGuard('jwt'))
   async getServerStats() {
+    // Share 1 hasil pengukuran setiap 2 detik untuk semua kasir/waiter yang terhubung
+    if (this.cachedStats && this.cachedStats.expiresAt > Date.now()) {
+      return this.cachedStats.data;
+    }
+
     const [cpu, mem, networkStats] = await Promise.all([
       si.currentLoad(),
       si.mem(),
@@ -104,15 +111,25 @@ export class SettingsController {
     ]);
 
     const netIface = networkStats[0] || { rx_sec: 0, tx_sec: 0 };
+    // Di Linux/Docker, `mem.used` ikut menghitung Page Cache/Buffers disk (yang otomatis dilepas OS),
+    // sehingga sering tampak 95-98% padahal RAM aplikasi sebenarnya rendah.
+    // Gunakan `mem.active` (atau `mem.total - mem.available`) untuk pemakaian RAM riil aplikasi.
+    const realUsedBytes =
+      mem.active && mem.active > 0
+        ? mem.active
+        : Math.max(0, mem.total - (mem.available || mem.free || 0));
 
-    return {
+    const payload = {
       cpu: Math.round(cpu.currentLoad),
-      memUsed: Math.round((mem.used / mem.total) * 100),
-      memUsedMB: Math.round(mem.used / 1024 / 1024),
+      memUsed: mem.total > 0 ? Math.round((realUsedBytes / mem.total) * 100) : 0,
+      memUsedMB: Math.round(realUsedBytes / 1024 / 1024),
       memTotalMB: Math.round(mem.total / 1024 / 1024),
       download: Math.round((netIface.rx_sec || 0) / 1024), // KB/s
       upload: Math.round((netIface.tx_sec || 0) / 1024), // KB/s
       timestamp: Date.now(),
     };
+
+    this.cachedStats = { data: payload, expiresAt: Date.now() + 2000 };
+    return payload;
   }
 }
